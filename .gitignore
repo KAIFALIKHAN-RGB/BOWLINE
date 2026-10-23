@@ -5,4 +5,6 @@ __pycache__/
 .vscode/
 chroma_db/heldout_click/
 data/chroma_db/
+data/index_status.json
+data/index_status.lock
 heldout_click/

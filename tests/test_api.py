@@ -1,11 +1,13 @@
 import asyncio
 from threading import Event, Thread
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 from src.api.app import get_repo_lock, health, run_indexing_task
 from src.utils.index_status import set_index_status
+from src.utils import index_status as index_status_module
 from src.indexing import indexer
 from src.storage.storage_lock import storage_access
 
@@ -13,6 +15,17 @@ from src.api.app import app
 
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolate_persisted_index_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(index_status_module, "STATUS_FILE", tmp_path / "index_status.json")
+    monkeypatch.setattr(index_status_module, "LOCK_FILE", tmp_path / "index_status.lock")
+    index_status_module.index_status.clear()
+    index_status_module.index_status_records.clear()
+    yield
+    index_status_module.index_status.clear()
+    index_status_module.index_status_records.clear()
 
 
 def test_root_endpoint():
@@ -71,6 +84,7 @@ def test_query_returns_pipeline_result():
     expected = {
         "answer": "The function adds two numbers.",
         "sources": [],
+        "repository": "sample_repo",
     }
 
     with (
@@ -97,6 +111,150 @@ def test_query_returns_pipeline_result():
         "What does add do?",
         "sample_repo",
     )
+
+
+def test_query_can_opt_into_react_agent(monkeypatch):
+    agent = MagicMock()
+    agent.run.return_value = "The parser is in parser.py."
+    agent_class = MagicMock(return_value=agent)
+
+    with (
+        patch(
+            "src.api.app.load_repositories",
+            return_value=["sample_repo"],
+        ),
+        patch("src.api.app.ReActAgent", agent_class),
+        patch("src.api.app.run_rag_pipeline") as mock_pipeline,
+    ):
+        response = client.post(
+            "/query",
+            json={
+                "query": "Where is parsing implemented?",
+                "repository": "sample_repo",
+                "agent": True,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "The parser is in parser.py.",
+        "sources": [],
+        "repository": "sample_repo",
+    }
+    agent_class.assert_called_once_with("sample_repo")
+    agent.run.assert_called_once_with("Where is parsing implemented?")
+    mock_pipeline.assert_not_called()
+
+
+def test_query_agent_executes_repository_tool_end_to_end(
+    monkeypatch,
+    tmp_path,
+):
+    repository = tmp_path / "demo-repository"
+    source_file = repository / "src" / "sample.py"
+    source_file.parent.mkdir(parents=True)
+    source_file.write_text(
+        "def greet():\n    return 'hello from the repository'\n",
+        encoding="utf-8",
+    )
+
+    responses = iter(
+        [
+            SimpleNamespace(
+                text=(
+                    "TOOL_CALL\n"
+                    '{"name":"read_source","arguments":'
+                    '{"file_path":"src/sample.py","start_line":1,"end_line":2}}'
+                )
+            ),
+            SimpleNamespace(
+                text="FINAL_ANSWER\nThe repository defines greet in src/sample.py."
+            ),
+        ]
+    )
+    model = MagicMock()
+    model.models.generate_content.side_effect = lambda **kwargs: next(responses)
+
+    monkeypatch.setattr(
+        "src.utils.repository_paths.load_repository_paths",
+        lambda: {"demo-repository": str(repository)},
+    )
+    monkeypatch.setattr(
+        "src.agents.react_agent._get_react_client",
+        lambda: model,
+    )
+    monkeypatch.setattr(
+        "src.agents.code_intelligence.retriever_module.collection",
+        MagicMock(),
+    )
+
+    with patch(
+        "src.api.app.load_repositories",
+        return_value=["demo-repository"],
+    ):
+        response = client.post(
+            "/query",
+            json={
+                "query": "Where is greet defined?",
+                "repository": "demo-repository",
+                "agent": True,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "The repository defines greet in src/sample.py.",
+        "sources": [],
+        "repository": "demo-repository",
+    }
+    assert model.models.generate_content.call_count == 2
+    second_prompt = model.models.generate_content.call_args_list[1].kwargs[
+        "contents"
+    ]
+    assert "hello from the repository" in second_prompt
+
+
+def test_query_exposes_typed_retrieval_sources_and_timing():
+    source = {
+        "code": "def example(): return 1",
+        "metadata": {
+            "repository": "sample_repo",
+            "file_path": "src/example.py",
+            "name": "example",
+            "type": "FunctionDef",
+            "start_line": 1,
+            "end_line": 1,
+            "parameters": "",
+            "parent_class": "None",
+            "return_type": "None",
+        },
+        "distance": 0.2,
+        "similarity": 80.0,
+        "ranking_score": 83.0,
+    }
+    with (
+        patch("src.api.app.load_repositories", return_value=["sample_repo"]),
+        patch(
+            "src.api.app.run_rag_pipeline",
+            return_value={
+                "answer": "It returns one.",
+                "sources": [source],
+                "retrieval_time_ms": 4.5,
+            },
+        ),
+    ):
+        response = client.post(
+            "/query",
+            json={"query": "What does example do?", "repository": "sample_repo"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "It returns one.",
+        "sources": [source],
+        "repository": "sample_repo",
+        "retrieval_time_ms": 4.5,
+    }
 
 
 def test_query_returns_500_when_pipeline_fails():
@@ -297,6 +455,19 @@ def test_index_status_returns_404_for_unknown_repository():
     assert response.status_code == 404
 
 
+def test_app_startup_recovers_interrupted_index_status():
+    set_index_status("startup_queued", "queued")
+    set_index_status("startup_running", "indexing")
+    set_index_status("startup_completed", "completed")
+    set_index_status("startup_failed", "failed")
+
+    with TestClient(app):
+        assert index_status_module.get_index_status("startup_queued") == "failed"
+        assert index_status_module.get_index_status("startup_running") == "failed"
+        assert index_status_module.get_index_status("startup_completed") == "completed"
+        assert index_status_module.get_index_status("startup_failed") == "failed"
+
+
 def test_repositories_returns_repository_list():
     with patch(
         "src.api.app.load_repositories",
@@ -321,6 +492,89 @@ def test_repositories_returns_empty_list():
     assert response.json() == {
         "repositories": [],
     }
+
+
+def test_repository_availability_distinguishes_registered_empty_and_usable():
+    with (
+        patch("src.api.app.load_repositories", return_value=["usable", "empty"]),
+        patch(
+            "src.api.app.repository_has_chunks",
+            side_effect=[True, False],
+        ),
+    ):
+        response = client.get("/repositories/availability")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "repositories": [
+            {"repository": "usable", "registered": True, "index_usable": True},
+            {"repository": "empty", "registered": True, "index_usable": False},
+        ]
+    }
+
+
+def test_repository_availability_returns_503_on_storage_error():
+    with (
+        patch("src.api.app.load_repositories", return_value=["sample_repo"]),
+        patch(
+            "src.api.app.repository_has_chunks",
+            side_effect=RuntimeError("storage unavailable"),
+        ),
+    ):
+        response = client.get("/repositories/availability")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "ChromaDB unavailable."
+
+
+def test_repository_availability_returns_503_when_collection_is_missing():
+    with (
+        patch("src.api.app.load_repositories", return_value=["sample_repo"]),
+        patch(
+            "src.api.app.repository_has_chunks",
+            side_effect=LookupError("collection missing"),
+        ),
+    ):
+        response = client.get("/repositories/availability")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "ChromaDB unavailable."
+
+
+def test_repository_listing_contract_is_unchanged():
+    with patch("src.api.app.load_repositories", return_value=["repo-a"]):
+        response = client.get("/repositories")
+
+    assert response.status_code == 200
+    assert response.json() == {"repositories": ["repo-a"]}
+
+
+def test_cors_preflight_allows_configured_vite_origin():
+    response = client.options(
+        "/query",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_cors_preflight_rejects_other_origins():
+    response = client.options(
+        "/query",
+        headers={
+            "Origin": "http://localhost:5174",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_delete_returns_404_for_unknown_repository():

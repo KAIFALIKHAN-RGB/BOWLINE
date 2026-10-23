@@ -1,13 +1,21 @@
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
 from src.rag.pipeline import run_rag_pipeline
 from pydantic import BaseModel, Field, field_validator
 from src.indexing.indexer import index_codebase
 from src.utils.repositories import load_repositories, delete_repository
-from src.storage.chroma_store import get_collection, delete_chunks_by_repository
+from src.storage.chroma_store import (
+    get_collection,
+    delete_chunks_by_repository,
+    repository_has_chunks,
+)
+from src.agents.react_agent import ReActAgent
 from src.utils.index_status import (
     clear_index_status,
     get_index_status,
+    recover_interrupted_indexing,
     set_index_status,
 )
 from src.utils.index_state import delete_repository_state
@@ -17,7 +25,19 @@ from src.storage.storage_lock import storage_access
 
 get_repo_lock = get_repository_lock
 
-app = FastAPI(title = "Codebase RAG API", version = "1.0.0")
+@asynccontextmanager
+async def lifespan(_app):
+    recover_interrupted_indexing()
+    yield
+
+
+app = FastAPI(title = "Codebase RAG API", version = "1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"],
+)
 
 @app.get("/")
 async def root():
@@ -44,6 +64,7 @@ async def health():
 class QueryRequest(BaseModel):
   query : str = Field(..., min_length=1 , max_length=4000)
   repository : str = Field(..., min_length=1)
+  agent : bool = False
 
   @field_validator("query", "repository")
   @classmethod
@@ -52,19 +73,49 @@ class QueryRequest(BaseModel):
       raise ValueError("Field cannot be blank.")
     return value.strip()
 
+class QuerySourceMetadata(BaseModel):
+  repository: str | None = None
+  file_path: str | None = None
+  name: str | None = None
+  type: str | None = None
+  start_line: int | None = None
+  end_line: int | None = None
+  parameters: str | None = None
+  parent_class: str | None = None
+  return_type: str | None = None
+
+class QuerySource(BaseModel):
+  code: str
+  metadata: QuerySourceMetadata
+  distance: float
+  similarity: float
+  ranking_score: float
+
 class QueryResponse(BaseModel):
   answer : str
-  sources : list
+  sources : list[QuerySource]
+  repository: str | None = None
+  retrieval_time_ms: float | None = None
 
-@app.post("/query", response_model=QueryResponse)
+@app.post(
+    "/query",
+    response_model=QueryResponse,
+    response_model_exclude_none=True,
+)
 async def query_rag(request: QueryRequest):
 
   try:
     repositories = load_repositories()
     if request.repository not in repositories:
         raise HTTPException(status_code=404, detail=f"Repository {request.repository} is not indexed.")
+    if request.agent:
+        return {
+            "answer": ReActAgent(request.repository).run(request.query),
+            "sources": [],
+            "repository": request.repository,
+        }
     result = run_rag_pipeline(request.query, request.repository)
-    return result
+    return {**result, "repository": request.repository}
 
   except HTTPException:
     raise 
@@ -105,6 +156,14 @@ class IndexStatusResponse(BaseModel):
 
 class RepositoryListResponse(BaseModel):
   repositories : list[str]
+
+class RepositoryAvailability(BaseModel):
+  repository: str
+  registered: bool
+  index_usable: bool
+
+class RepositoryAvailabilityResponse(BaseModel):
+  repositories: list[RepositoryAvailability]
 
 @app.post("/index", response_model=IndexResponse, status_code=202)
 async def index_repository(request: IndexRequest, background_tasks: BackgroundTasks):
@@ -166,6 +225,29 @@ async def get_repositories():
     return {
         "repositories": load_repositories()
     }
+
+@app.get(
+    "/repositories/availability",
+    response_model=RepositoryAvailabilityResponse,
+)
+async def get_repository_availability():
+    repositories = load_repositories()
+    try:
+        return {
+            "repositories": [
+                {
+                    "repository": repository,
+                    "registered": True,
+                    "index_usable": repository_has_chunks(repository),
+                }
+                for repository in repositories
+            ]
+        }
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="ChromaDB unavailable.",
+        )
 
 @app.delete("/repositories/{repo_name}")
 async def remove_repository(repo_name: str):

@@ -102,3 +102,17 @@ def test_does_not_include_external_packages_as_internal_edges(tmp_path):
         "numpy",
         "fastapi",
     }
+
+
+def test_ignores_python_bytecode_cache_directories(tmp_path):
+    write_file(tmp_path, "main.py", "import generated\n")
+    write_file(
+        tmp_path,
+        "__pycache__/generated.py",
+        "value = 1\n",
+    )
+
+    graph = build_import_graph(tmp_path)
+
+    assert "__pycache__/generated.py" not in graph.nodes
+    assert graph.edges["main.py"] == set()

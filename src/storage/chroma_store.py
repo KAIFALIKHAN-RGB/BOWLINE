@@ -28,6 +28,32 @@ def get_collection_unlocked():
     return collection
 
 
+def get_existing_collection_unlocked():
+    """Return the persisted collection without creating it when absent."""
+    global client, collection
+
+    if collection is not None:
+        return collection
+
+    if client is None:
+        client = chromadb.PersistentClient(path="data/chroma_db")
+
+    collection = client.get_collection(name="code_chunks")
+    return collection
+
+
+def repository_has_chunks(repository):
+    """Return whether ChromaDB contains at least one chunk for a repository."""
+    with storage_access():
+        active_collection = get_existing_collection_unlocked()
+        result = active_collection.get(
+            where={"repository": repository},
+            limit=1,
+            include=["metadatas"],
+        )
+    return bool(result.get("ids"))
+
+
 def get_storage_generation():
     return _storage_generation
 

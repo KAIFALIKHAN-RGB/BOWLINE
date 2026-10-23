@@ -1,7 +1,62 @@
 from threading import Event, Thread
+from unittest.mock import MagicMock
 
 from src.storage import chroma_store
 from src.storage.storage_lock import storage_access
+
+
+def test_repository_has_chunks_filters_by_repository(monkeypatch):
+    collection = MagicMock()
+    collection.get.return_value = {"ids": ["chunk-1"], "metadatas": [{}]}
+    monkeypatch.setattr(chroma_store, "collection", collection)
+    monkeypatch.setattr(chroma_store, "client", object())
+
+    assert chroma_store.repository_has_chunks("repo-a") is True
+    collection.get.assert_called_once_with(
+        where={"repository": "repo-a"},
+        limit=1,
+        include=["metadatas"],
+    )
+
+
+def test_repository_has_chunks_returns_false_for_empty_index(monkeypatch):
+    collection = MagicMock()
+    collection.get.return_value = {"ids": [], "metadatas": []}
+    monkeypatch.setattr(chroma_store, "collection", collection)
+    monkeypatch.setattr(chroma_store, "client", object())
+
+    assert chroma_store.repository_has_chunks("repo-a") is False
+
+
+def test_repository_has_chunks_does_not_create_missing_collection(monkeypatch):
+    client = MagicMock()
+    client.get_collection.side_effect = LookupError("collection missing")
+    monkeypatch.setattr(chroma_store, "collection", None)
+    monkeypatch.setattr(chroma_store, "client", client)
+
+    try:
+        chroma_store.repository_has_chunks("repo-a")
+    except LookupError as error:
+        assert str(error) == "collection missing"
+    else:
+        raise AssertionError("a missing collection must remain unavailable")
+
+    client.get_collection.assert_called_once_with(name="code_chunks")
+    client.get_or_create_collection.assert_not_called()
+
+
+def test_repository_has_chunks_propagates_storage_errors(monkeypatch):
+    collection = MagicMock()
+    collection.get.side_effect = RuntimeError("storage unavailable")
+    monkeypatch.setattr(chroma_store, "collection", collection)
+    monkeypatch.setattr(chroma_store, "client", object())
+
+    try:
+        chroma_store.repository_has_chunks("repo-a")
+    except RuntimeError as error:
+        assert str(error) == "storage unavailable"
+    else:
+        raise AssertionError("storage errors must not look like an empty index")
 
 
 def test_reset_callback_registration_is_idempotent(monkeypatch):

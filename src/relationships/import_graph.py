@@ -47,7 +47,7 @@ def build_import_graph(repository_path):
     ignored_dirs = {
         ".venv",
         "venv",
-        "pycache",
+        "__pycache__",
         ".git",
         "tests",
     }

@@ -108,6 +108,8 @@ Successful response fields:
 ```json
 {
   "answer": "Generated answer text",
+  "repository": "python-dotenv",
+  "retrieval_time_ms": 12.34,
   "sources": [
     {
       "code": "def example(): ...",
@@ -127,9 +129,13 @@ Successful response fields:
 }
 ```
 
-The declared `QueryResponse` schema contains `answer` and `sources`. The pipeline also produces `retrieval_time_ms`; the service implementation returns the pipeline result, but this timing field is not declared in the Pydantic response model.
+The response retains `answer` and `sources` and adds the optional top-level `repository` and `retrieval_time_ms` fields. Each normal retrieval source is typed with `code`, `metadata`, `distance`, `similarity`, and `ranking_score`. Metadata fields are repository, file path, name, type, start and end lines, parameters, parent class, and return type. Optional fields can be omitted when unavailable.
 
 Normal API queries use vector-only retrieval. Graph-aware retrieval is not enabled by this endpoint.
+
+For an explicitly requested experimental ReAct query, set `"agent": true` in the same request. This invokes the bounded agent with the repository-bound code tools and returns its final answer with an empty `sources` list because tool results are not exposed as API source records. The default `"agent": false` path remains the standard vector-only RAG pipeline. Agent requests require `GEMINI_API_KEY`.
+
+Agent responses include the selected `repository` but keep `sources` empty. The API does not create citations from agent tool activity.
 
 ### `POST /index`
 
@@ -170,6 +176,8 @@ Returns the current indexing status:
 
 If no status exists for the name, the endpoint returns HTTP 404.
 
+Index statuses are persisted in `data/index_status.json`. On application startup, statuses left `queued` or `indexing` are changed to `failed` with an interruption detail. A missing status remains distinct and returns 404. Status is tracked per repository; the API does not expose job IDs or job history. Recovery assumes a single API process; run the local service with one worker.
+
 ### `GET /repositories`
 
 Lists repository names recorded by the application:
@@ -181,6 +189,22 @@ Lists repository names recorded by the application:
   ]
 }
 ```
+
+This endpoint continues to return registered repository names; registration alone does not guarantee that ChromaDB contains usable chunks. `GET /repositories/availability` adds an explicit check:
+
+```json
+{
+  "repositories": [
+    {"repository": "my-repository", "registered": true, "index_usable": true}
+  ]
+}
+```
+
+An empty index is reported with `index_usable: false`. If ChromaDB cannot be checked, the endpoint returns HTTP 503 instead of reporting an empty index.
+
+### Local frontend development
+
+The API allows browser requests from the exact Vite development origin `http://localhost:5173`. When a Vite frontend is added, configure its API URL through `VITE_API_BASE_URL` (for example, `http://localhost:8000`) rather than hard-coding the backend URL in components. No frontend application or Vite configuration is included yet.
 
 ### `DELETE /repositories/{repo_name}`
 
