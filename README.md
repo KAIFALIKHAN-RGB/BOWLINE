@@ -369,8 +369,10 @@ Start the FastAPI service with the local-only Uvicorn entry point:
 ```
 
 The server binds to `127.0.0.1`. The API also rejects non-loopback requests;
-CORS settings do not provide authentication. The project does not define a
-deployment URL in the repository.
+CORS settings do not provide authentication. For the public demo deployment
+configuration, see [Public demo deployment](#public-demo-deployment). Render
+assigns the live service URL after deployment; no fixed production URL is
+checked into this repository.
 
 `POST /index` accepts paths inside the project root by default. To index
 repositories elsewhere, set `CODEBASE_ALLOWED_REPOSITORY_ROOTS` to a
