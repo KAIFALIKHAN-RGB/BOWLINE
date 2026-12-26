@@ -83,6 +83,7 @@ def recover_interrupted_indexing():
         for record in records.values():
             if isinstance(record, dict) and record.get("status") in {
                 "queued",
+                "cloning",
                 "indexing",
             }:
                 record["status"] = "failed"
@@ -94,14 +95,16 @@ def recover_interrupted_indexing():
         _sync_memory(records)
 
 
-def set_index_status(repo_name, status):
+def set_index_status(repo_name, status, detail=None):
     with _status_lock():
         records = _read_records()
         record = {
             "status": status,
             "updated_at": _timestamp(),
         }
-        if status == "failed":
+        if detail:
+            record["detail"] = str(detail)
+        elif status == "failed":
             previous = records.get(repo_name, {})
             if isinstance(previous, dict) and previous.get("detail"):
                 record["detail"] = previous["detail"]
@@ -126,6 +129,18 @@ def get_index_status_record(repo_name):
         _sync_memory(records)
     record = records.get(repo_name)
     return dict(record) if isinstance(record, dict) else None
+
+
+def list_index_statuses():
+    """Return every repository status currently stored on disk."""
+    with _status_lock():
+        records = _read_records()
+        _sync_memory(records)
+    return {
+        repository: record.get("status")
+        for repository, record in records.items()
+        if isinstance(record, dict)
+    }
 
 
 def clear_index_status(repo_name):

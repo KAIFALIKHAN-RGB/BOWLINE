@@ -113,6 +113,10 @@ def test_default_tools_refresh_collection_after_reset(monkeypatch):
         lambda: second,
     )
     monkeypatch.setattr(
+        "src.agents.code_intelligence.chroma_store.get_repository_collection_unlocked",
+        lambda repository: second,
+    )
+    monkeypatch.setattr(
         "src.agents.code_intelligence.chroma_store.get_storage_generation",
         lambda: generation + 1,
     )

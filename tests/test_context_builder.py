@@ -16,7 +16,7 @@ def test_build_context_with_valid_chunk():
 
     context = build_context(chunks)
 
-    assert "[Source 1]" in context
+    assert "[Vector Source 1]" in context
     assert "File: src/main.py" in context
     assert "Symbol: hello" in context
     assert "Lines: 1 - 2" in context
@@ -45,7 +45,7 @@ def test_build_context_skips_invalid_chunks():
 
     context = build_context(chunks)
 
-    assert "[Source 5]" in context
+    assert "[Vector Source 5]" in context
     assert "def valid():" in context
     assert "invalid" not in context
 
@@ -75,7 +75,7 @@ def test_build_context_with_missing_metadata():
 
     context = build_context(chunks)
 
-    assert "[Source 1]" in context
+    assert "[Vector Source 1]" in context
     assert "File: Unknown" in context
     assert "Symbol: Unknown" in context
     assert "Lines: ? - ?" in context
@@ -103,7 +103,7 @@ def test_build_context_skips_invalid_chunks():
 
     context = build_context(chunks)
 
-    assert "[Source 1]" in context
+    assert "[Vector Source 1]" in context
     assert "def valid():" in context
     assert "invalid" not in context
 
@@ -132,12 +132,44 @@ def test_build_context_with_multiple_chunks():
 
     context = build_context(chunks)
 
-    assert "[Source 1]" in context
-    assert "[Source 2]" in context
+    assert "[Vector Source 1]" in context
+    assert "[Vector Source 2]" in context
     assert "src/first.py" in context
     assert "src/second.py" in context
     assert "def first():" in context
     assert "def second():" in context
+
+
+def test_build_context_labels_graph_sources_and_enforces_character_budget():
+    context = build_context(
+        [
+            {
+                "code": "x" * 200,
+                "metadata": {"file_path": "src/vector.py"},
+            },
+            {
+                "code": "y" * 200,
+                "source_origin": "graph",
+                "metadata": {"file_path": "src/related.py"},
+            },
+        ],
+        max_characters=180,
+    )
+
+    assert len(context) <= 180
+    assert "[Vector Source 1]" in context
+    assert "[Graph Context 2]" not in context
+
+    graph_context = build_context(
+        [
+            {
+                "code": "related",
+                "source_origin": "graph",
+                "metadata": {"file_path": "src/related.py"},
+            }
+        ]
+    )
+    assert "[Graph Context 1]" in graph_context
 
 
 def test_build_context_empty_chunks():

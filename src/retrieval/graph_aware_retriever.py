@@ -3,6 +3,8 @@ from typing import Any
 
 from src.relationships.graph_expander import expand_related_files
 
+MAX_GRAPH_SUPPLEMENTS = 2
+
 
 def _normalize_path(path: str) -> str:
     return str(path).replace("\\", "/")
@@ -50,6 +52,16 @@ def _rank_combined_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             chunk.get("metadata", {}).get("end_line", 0) or 0,
         ),
     )
+
+
+def _with_source_origin(
+    chunks: list[dict[str, Any]],
+    origin: str,
+) -> list[dict[str, Any]]:
+    return [
+        {**chunk, "source_origin": origin}
+        for chunk in chunks
+    ]
 
 
 def _related_query_paths(
@@ -106,10 +118,13 @@ def graph_aware_search(
         for chunk in seed_response.get("results", [])
         if _has_repository(chunk, repository)
     ]
+    vector_chunks = seed_chunks
 
     if not seed_chunks:
         return {
             "results": [],
+            "vector_results": [],
+            "graph_results": [],
             "retrieval_time_ms": seed_response.get("retrieval_time_ms", 0.0),
         }
 
@@ -137,7 +152,9 @@ def graph_aware_search(
 
     if not seed_files:
         return {
-            "results": seed_chunks[:k],
+            "results": vector_chunks[:k],
+            "vector_results": vector_chunks[:k],
+            "graph_results": [],
             "retrieval_time_ms": seed_response.get("retrieval_time_ms", 0.0),
         }
 
@@ -151,7 +168,9 @@ def graph_aware_search(
 
     if not related_files:
         return {
-            "results": seed_chunks[:k],
+            "results": vector_chunks[:k],
+            "vector_results": vector_chunks[:k],
+            "graph_results": [],
             "retrieval_time_ms": seed_response.get("retrieval_time_ms", 0.0),
         }
 
@@ -159,7 +178,9 @@ def graph_aware_search(
 
     if not related_query_paths:
         return {
-            "results": seed_chunks[:k],
+            "results": vector_chunks[:k],
+            "vector_results": vector_chunks[:k],
+            "graph_results": [],
             "retrieval_time_ms": seed_response.get("retrieval_time_ms", 0.0),
         }
 
@@ -178,22 +199,28 @@ def graph_aware_search(
         if _has_repository(chunk, repository)
     ]
 
-    combined = []
+    vector_keys = {_chunk_key(chunk) for chunk in seed_chunks}
+    graph_chunks = []
     seen = set()
 
-    for chunk in seed_chunks + related_chunks:
+    for chunk in related_chunks:
         key = _chunk_key(chunk)
 
-        if key in seen:
+        if key in vector_keys or key in seen:
             continue
 
         seen.add(key)
-        combined.append(chunk)
+        graph_chunks.append(chunk)
+        if len(graph_chunks) >= MAX_GRAPH_SUPPLEMENTS:
+            break
 
-    combined = _rank_combined_chunks(combined)
+    graph_chunks = _with_source_origin(graph_chunks, "graph")
+    combined = vector_chunks[:k] + graph_chunks
 
     return {
-        "results": combined[:k],
+        "results": combined,
+        "vector_results": vector_chunks[:k],
+        "graph_results": graph_chunks,
         "retrieval_time_ms": (
             seed_response.get("retrieval_time_ms", 0.0)
             + related_response.get("retrieval_time_ms", 0.0)

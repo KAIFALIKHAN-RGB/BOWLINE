@@ -50,6 +50,44 @@ def test_pipeline_forwards_threshold_without_scaling():
     assert result["sources"] == mock_retrieval_output["results"]
     assert result["retrieval_time_ms"] == 5.0
 
+def test_pipeline_preserves_explicit_scoring_fields():
+    source = {
+        "code": "def load_config(): return {}",
+        "metadata": {
+            "repository": "sample_repo",
+            "file_path": "src/config.py",
+            "name": "load_config",
+            "start_line": 1,
+            "end_line": 1,
+        },
+        "distance": 0.75,
+        "semantic_similarity": 25.0,
+        "similarity": 40.0,
+        "admission_score": 40.0,
+        "symbol_match": "exact",
+        "symbol_bonus": 15.0,
+        "path_adjustment": 3.0,
+        "ranking_score": 43.0,
+    }
+
+    with (
+        patch(
+            "src.rag.pipeline.search",
+            return_value={"results": [source], "retrieval_time_ms": 4.0},
+        ),
+        patch("src.rag.pipeline.build_context", return_value="CODE CONTEXT"),
+        patch("src.rag.pipeline.generate_answer", return_value="Grounded answer"),
+    ):
+        result = run_rag_pipeline(
+            "Where is load_config defined?",
+            repository="sample_repo",
+        )
+
+    assert result["sources"] == [source]
+    assert result["sources"][0]["admission_score"] == 40.0
+    assert result["sources"][0]["ranking_score"] == 43.0
+
+
 def test_pipeline_stops_when_no_relevant_chunks_found():
     mock_retrieval_output = {
         "results": [],
@@ -249,6 +287,69 @@ def test_pipeline_uses_vector_search_when_repository_path_missing():
     mock_graph_search.assert_not_called()
     assert result["sources"] == []
     assert result["retrieval_time_ms"] == 4.0
+
+
+def test_pipeline_reports_graph_mode_and_source_origins():
+    vector = {
+        "code": "def add(): return 1",
+        "metadata": {"file_path": "src/main.py"},
+        "distance": 0.1,
+        "similarity": 90.0,
+        "ranking_score": 93.0,
+    }
+    graph_chunk = {
+        "code": "def helper(): return 1",
+        "metadata": {"file_path": "src/helper.py"},
+        "distance": 0.2,
+        "similarity": 80.0,
+        "ranking_score": 83.0,
+        "source_origin": "graph",
+    }
+    output = {
+        "results": [vector, graph_chunk],
+        "retrieval_time_ms": 8.0,
+    }
+
+    with (
+        patch("src.rag.pipeline.get_repository_path", return_value="/repo"),
+        patch("src.rag.pipeline.build_import_graph", return_value=MagicMock()),
+        patch("src.rag.pipeline.graph_aware_search", return_value=output),
+        patch("src.rag.pipeline.build_context", return_value="context"),
+        patch("src.rag.pipeline.generate_answer", return_value="answer"),
+    ):
+        result = run_rag_pipeline("Where is add?", "repo", graph_aware=True)
+
+    assert result["retrieval_mode"] == "graph"
+    assert result["retrieval_fallback"] is None
+    assert result["sources"][0]["source_origin"] == "vector"
+    assert result["sources"][1]["source_origin"] == "graph"
+
+
+def test_pipeline_reports_graph_fallback_when_graph_retrieval_fails():
+    vector_output = {
+        "results": [
+            {
+                "code": "def add(): return 1",
+                "metadata": {"file_path": "src/main.py"},
+                "distance": 0.1,
+                "similarity": 90.0,
+                "ranking_score": 93.0,
+            }
+        ],
+        "retrieval_time_ms": 4.0,
+    }
+
+    with (
+        patch("src.rag.pipeline.get_repository_path", return_value="/repo"),
+        patch("src.rag.pipeline.build_import_graph", side_effect=OSError),
+        patch("src.rag.pipeline.search", return_value=vector_output),
+        patch("src.rag.pipeline.build_context", return_value="context"),
+        patch("src.rag.pipeline.generate_answer", return_value="answer"),
+    ):
+        result = run_rag_pipeline("Where is add?", "repo", graph_aware=True)
+
+    assert result["retrieval_mode"] == "vector"
+    assert result["retrieval_fallback"] == "graph_retrieval_failed"
 
 
 def test_pipeline_falls_back_to_vector_search_when_graph_build_fails():

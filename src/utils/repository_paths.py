@@ -2,6 +2,7 @@ import json
 import os
 
 from filelock import FileLock
+from src.utils.atomic_json import atomic_write_json
 
 
 REPO_PATH_FILE = "data/repository_paths.json"
@@ -37,9 +38,7 @@ def save_repository_path(repo_name, repo_path):
             )
 
         paths[repo_name] = canonical_path
-
-        with open(REPO_PATH_FILE, "w", encoding="utf-8") as f:
-            json.dump(paths, f, indent=4)
+        atomic_write_json(REPO_PATH_FILE, paths)
 
 
 def get_repository_path(repo_name):
@@ -55,12 +54,6 @@ def delete_repository_path(repo_name):
             return False
 
         del paths[repo_name]
-
-        with open(
-            REPO_PATH_FILE,
-            "w",
-            encoding="utf-8",
-        ) as f:
-            json.dump(paths, f, indent=4)
+        atomic_write_json(REPO_PATH_FILE, paths)
 
     return True

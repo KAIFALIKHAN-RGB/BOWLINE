@@ -73,7 +73,7 @@ def build_import_graph(repository_path):
         relative = file_path.relative_to(repository_path)
         parts = list(relative.with_suffix("").parts)
 
-        if parts[-1] == "init":
+        if parts[-1] == "__init__":
             module_parts = parts[:-1]
         else:
             module_parts = parts

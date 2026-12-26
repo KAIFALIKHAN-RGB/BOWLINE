@@ -1,6 +1,7 @@
 import json
 import os
 from filelock import FileLock
+from src.utils.atomic_json import atomic_write_json
 
 REPO_FILE = "data/repositories.json"
 
@@ -21,9 +22,7 @@ def save_repository(repo_name):
 
       if repo_name not in repos:
         repos.append(repo_name)
-
-        with open(REPO_FILE, "w") as f:
-           json.dump(repos, f, indent=4)
+        atomic_write_json(REPO_FILE, repos)
 
 def delete_repository(repo_name):
     with FileLock(LOCK_FILE):
@@ -33,8 +32,6 @@ def delete_repository(repo_name):
             return False
 
         repos.remove(repo_name)
-
-        with open(REPO_FILE, "w") as f:
-            json.dump(repos, f, indent=4)
+        atomic_write_json(REPO_FILE, repos)
 
         return True

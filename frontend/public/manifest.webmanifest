@@ -1,0 +1,23 @@
+{
+  "name": "Bowline — Codebase Intelligence",
+  "short_name": "Bowline",
+  "description": "Understand how your code connects. Ask your codebase questions and explore grounded answers, citations, code, and dependencies.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8f1f5",
+  "theme_color": "#21152b",
+  "icons": [
+    {
+      "src": "/brand/bowline-app-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

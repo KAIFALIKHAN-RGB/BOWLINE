@@ -11,7 +11,7 @@ def write_file(root: Path, relative_path: str, content: str):
 
 def test_resolves_absolute_internal_import(tmp_path):
     write_file(tmp_path, "main.py", "from utils.helpers import add\n")
-    write_file(tmp_path, "utils/init.py", "")
+    write_file(tmp_path, "utils/__init__.py", "")
     write_file(tmp_path, "utils/helpers.py", "def add(): pass\n")
 
     graph = build_import_graph(tmp_path)
@@ -21,13 +21,31 @@ def test_resolves_absolute_internal_import(tmp_path):
 
 
 def test_resolves_relative_import(tmp_path):
-    write_file(tmp_path, "package/init.py", "")
+    write_file(tmp_path, "package/__init__.py", "")
     write_file(tmp_path, "package/main.py", "from .utils import helper\n")
     write_file(tmp_path, "package/utils.py", "def helper(): pass\n")
 
     graph = build_import_graph(tmp_path)
 
     assert graph.edges["package/main.py"] == {"package/utils.py"}
+
+
+def test_maps_package_initializer_to_package_module(tmp_path):
+    write_file(tmp_path, "package/__init__.py", "value = 1\n")
+    write_file(tmp_path, "main.py", "import package\n")
+
+    graph = build_import_graph(tmp_path)
+
+    assert graph.edges["main.py"] == {"package/__init__.py"}
+
+
+def test_resolves_import_from_package_initializer(tmp_path):
+    write_file(tmp_path, "package/__init__.py", "value = 1\n")
+    write_file(tmp_path, "main.py", "from package import value\n")
+
+    graph = build_import_graph(tmp_path)
+
+    assert graph.edges["main.py"] == {"package/__init__.py"}
 
 
 def test_handles_missing_module_without_crashing(tmp_path):

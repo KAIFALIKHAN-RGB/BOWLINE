@@ -47,7 +47,10 @@ def test_generate_answer_returns_text(monkeypatch):
 
     assert result == "mocked answer"
 
-    mock_client_cls.assert_called_once_with(api_key="fake-api-key")
+    mock_client_cls.assert_called_once()
+    client_kwargs = mock_client_cls.call_args.kwargs
+    assert client_kwargs["api_key"] == "fake-api-key"
+    assert client_kwargs["http_options"].timeout == llm_client.GENERATION_REQUEST_TIMEOUT_MS
 
     mock_client.models.generate_content.assert_called_once()
 

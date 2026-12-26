@@ -1,4 +1,5 @@
 from threading import Event, Thread
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 from src.storage import chroma_store
@@ -57,6 +58,44 @@ def test_repository_has_chunks_propagates_storage_errors(monkeypatch):
         assert str(error) == "storage unavailable"
     else:
         raise AssertionError("storage errors must not look like an empty index")
+
+
+def test_repository_file_count_counts_distinct_files_for_repository(monkeypatch):
+    collection = MagicMock()
+    collection.get.return_value = {
+        "metadatas": [
+            {"repository": "repo-a", "file_path": "a.py"},
+            {"repository": "repo-a", "file_path": "a.py"},
+            {"repository": "repo-a", "file_path": "b.py"},
+            {"repository": "repo-b", "file_path": "other.py"},
+            {"repository": "repo-a", "file_path": None},
+        ]
+    }
+    monkeypatch.setattr(chroma_store, "storage_access", lambda: nullcontext())
+    monkeypatch.setattr(
+        chroma_store,
+        "get_existing_collection_unlocked",
+        lambda: collection,
+    )
+
+    assert chroma_store.get_repository_file_count("repo-a") == 2
+    collection.get.assert_called_once_with(
+        where={"repository": "repo-a"},
+        include=["metadatas"],
+    )
+
+
+def test_connection_check_does_not_require_or_create_collection(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(chroma_store, "client", None)
+    monkeypatch.setattr(chroma_store, "collection", None)
+    monkeypatch.setattr(chroma_store.chromadb, "PersistentClient", lambda **kwargs: client)
+
+    assert chroma_store.check_connection() is True
+
+    client.heartbeat.assert_called_once_with()
+    client.get_collection.assert_not_called()
+    client.get_or_create_collection.assert_not_called()
 
 
 def test_reset_callback_registration_is_idempotent(monkeypatch):

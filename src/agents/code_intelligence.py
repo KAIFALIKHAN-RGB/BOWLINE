@@ -176,9 +176,16 @@ class CodeIntelligenceTools:
                 or self._collection_generation
                 != chroma_store.get_storage_generation()
             ):
-                self.collection = chroma_store.get_collection_unlocked()
+                self.collection = chroma_store.get_repository_collection_unlocked(
+                    self.repository
+                )
                 self._collection_generation = (
                     chroma_store.get_storage_generation()
+                )
+            elif self._uses_default_collection:
+                # Do not retain a previous repository generation between tools.
+                self.collection = chroma_store.get_repository_collection_unlocked(
+                    self.repository
                 )
 
             result = self.collection.get(

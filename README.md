@@ -2,7 +2,7 @@
 
 Codebase RAG System is a Python-focused retrieval-augmented generation application for asking natural-language questions about indexed repositories. It parses Python source code into AST-based semantic chunks, embeds those chunks for vector search, stores them in persistent ChromaDB, builds grounded context, and generates answers with Gemini.
 
-The project includes a FastAPI service for indexing repositories, querying indexed code, checking index status, listing repositories, and removing repository data.
+The project includes a FastAPI service for indexing repositories, querying indexed code, checking index status, listing repositories, and removing repository data. A React/Vite interface in `frontend/` provides repository browsing, grounded answers, code inspection, and import graph views.
 
 ## What is implemented
 
@@ -24,9 +24,9 @@ The indexing pipeline:
    - containing class, when applicable
    - return annotation, when available
 6. Generates embeddings with Sentence Transformers using `all-MiniLM-L6-v2`.
-7. Stores code, embeddings, and metadata in the persistent ChromaDB collection `code_chunks`.
+7. Stores code, embeddings, and metadata in a private ChromaDB generation for that repository. Existing indexes in the shared `code_chunks` collection remain readable until the repository is successfully migrated.
 
-Chunks use stable IDs based on file path and line range. Indexing uses ChromaDB upserts and maintains repository file-hash state so unchanged files can be skipped. Repository indexing runs as a FastAPI background task and exposes `indexing`, `completed`, and `failed` status values.
+Reindexing writes to a staging collection and publishes it by atomically updating the local active-generation manifest only after the stored records are verified. Queries use only the active generation. Unchanged files reuse their existing vectors; changed files are embedded again. File hashes use repository-relative keys, and legacy absolute-path keys are normalized during reindexing. Repository indexing runs as a FastAPI background task and exposes `queued`, `indexing`, `completed`, and `failed` status values.
 
 ### Retrieval
 
@@ -34,14 +34,14 @@ The vector retriever:
 
 - embeds the natural-language query with the same Sentence Transformers model;
 - retrieves an over-fetched candidate set from ChromaDB;
-- converts cosine distance into a similarity percentage;
-- applies the configured similarity threshold;
-- boosts results when the complete normalized symbol name appears in the query;
-- prefers production `src` files over test files;
+- converts cosine distance into a semantic similarity percentage;
+- applies the configured similarity threshold before any path preference;
+- adds a bounded symbol bonus when a specific normalized symbol name appears in the query;
+- ranks admitted results with a small preference for production `src` files over test files;
 - removes duplicate chunks;
 - applies deterministic ordering and returns up to `k` results.
 
-Each result contains the code plus metadata, vector distance, similarity, and `ranking_score`.
+Each result contains the code plus metadata, vector distance, `similarity`, and `ranking_score`. Path preference affects ranking only and cannot admit a result below the threshold.
 
 ### RAG answer generation
 
@@ -59,7 +59,7 @@ The context builder formats each retrieved chunk with its source number, file, s
 
 ### FastAPI service
 
-The application is defined in `src/api/app.py` and can be run with Uvicorn. The service uses persistent local files and ChromaDB under `data/`; it is intended for local development and evaluation rather than a claim of production deployment readiness.
+The application is defined in `src/api/app.py` and can be run with Uvicorn. The service uses persistent local files and ChromaDB under `data/`. Local runs stay on loopback only. A public demo deployment uses `CODEBASE_PUBLIC_MODE=true`, as described in "Deploy a public demo" below.
 
 ## API
 
@@ -75,18 +75,26 @@ Returns a basic service message:
 
 ### `GET /health`
 
-Checks whether the ChromaDB collection can be opened and counted.
+Checks API availability and ChromaDB connectivity without opening or creating
+the `code_chunks` collection. It also reports whether the embedding model is
+`loaded`, `not_loaded`, or `unavailable`; a basic health check does not load the
+model.
 
 Successful response:
 
 ```json
 {
   "status": "healthy",
-  "chromadb": "connected"
+  "api": "available",
+  "chromadb": "connected",
+  "embedding_model": "not_loaded"
 }
 ```
 
-If ChromaDB is unavailable, the endpoint returns HTTP 503 with a `detail` message.
+The embedding model is loaded only for embedding work, not for startup or
+health checks. If ChromaDB is unavailable, the endpoint returns HTTP 503 with
+`api: "available"`, `chromadb: "unavailable"`, the model state, and a `detail`
+message.
 
 ### `POST /query`
 
@@ -131,11 +139,57 @@ Successful response fields:
 
 The response retains `answer` and `sources` and adds the optional top-level `repository` and `retrieval_time_ms` fields. Each normal retrieval source is typed with `code`, `metadata`, `distance`, `similarity`, and `ranking_score`. Metadata fields are repository, file path, name, type, start and end lines, parameters, parent class, and return type. Optional fields can be omitted when unavailable.
 
-Normal API queries use vector-only retrieval. Graph-aware retrieval is not enabled by this endpoint.
+Normal API queries use vector-only retrieval by default. Set `"retrieval_mode": "graph"` to request graph-aware retrieval; the response then reports `retrieval_mode` and `retrieval_fallback` when the pipeline falls back to vector retrieval.
+
+Whole-repository overview questions in Layer 3 (for example “What does this repo do?”, “What does this repo contain?”, “What can it perform?”, “What is this repo about?”, “Describe this repository”) use repository overview evidence instead of vector search. The API reads the README, common project files, and the indexed Python files with their module docstrings and top-level classes and functions from the selected repository folder, then asks the model for a grounded overview. Overview sources are Python module file headers from the same repository. If the repository has no readable files, the request keeps the normal search path and still returns no evidence when nothing matches.
 
 For an explicitly requested experimental ReAct query, set `"agent": true` in the same request. This invokes the bounded agent with the repository-bound code tools and returns its final answer with an empty `sources` list because tool results are not exposed as API source records. The default `"agent": false` path remains the standard vector-only RAG pipeline. Agent requests require `GEMINI_API_KEY`.
 
 Agent responses include the selected `repository` but keep `sources` empty. The API does not create citations from agent tool activity.
+
+### `POST /query/universal`
+
+Searches all usable indexed repositories when no repository is selected. Use `repository_choice` to limit the search to one repository.
+
+Request body:
+
+```json
+{
+  "query": "Where is the command execution logic implemented?"
+}
+```
+
+The response includes `result_kind` (`general`, `grounded`, `clarification`, or `no_evidence`), optional `answer`, matched `repository` and `repositories`, `sources`, and retrieval metadata. General questions are routed to a non-repository answer. Questions without enough repository evidence return `no_evidence` instead of an ungrounded answer.
+
+### `POST /repositories/import`
+
+Imports a public GitHub repository by cloning it into a managed local folder and indexing it with the existing indexing pipeline. Layer 3 (“Ask & Understand”) has an “Import and index” form that calls this endpoint.
+
+Request body:
+
+```json
+{
+  "url": "https://github.com/owner/repository"
+}
+```
+
+Only HTTPS `github.com` repository root URLs are accepted. The API rejects other hosts, embedded credentials, ports, query or fragment parts, extra path segments, malformed URLs, and encoded characters with HTTP 400. Private repositories are not supported.
+
+Successful response: HTTP 202
+
+```json
+{
+  "success": true,
+  "repository": "repository",
+  "status": "queued",
+  "already_imported": false,
+  "message": "Import started for 'repository'. The repository will be cloned and indexed on this machine."
+}
+```
+
+Cloning and indexing happen locally on the machine that runs the API. Git runs without shell interpolation in a staging folder inside `data/imported_repositories/`, and the finished clone is moved to `data/imported_repositories/<repository>`. Clone paths stay inside that managed folder. Status values are `queued`, `cloning`, `indexing`, `completed`, and `failed`; the status endpoint returns a `detail` message for failures. Failed clones or indexing runs remove the managed copy and report HTTP failure statuses through the status endpoint, so a failed import is never reported as complete.
+
+Importing the same GitHub URL again does not create a conflicting copy: if the repository is already imported and indexed, the API returns `already_imported: true` and the existing repository is selected in Layer 3. A different GitHub URL that uses an existing repository name, or a name already registered from a local folder, returns HTTP 409 with an actionable message. The import uses the repository name as the index name, matching the local indexing behavior.
 
 ### `POST /index`
 
@@ -202,13 +256,36 @@ This endpoint continues to return registered repository names; registration alon
 
 An empty index is reported with `index_usable: false`. If ChromaDB cannot be checked, the endpoint returns HTTP 503 instead of reporting an empty index.
 
+### `GET /repositories/details`
+
+Returns registration and index details for each registered repository: `registered`, `index_usable`, `status`, `file_count`, and `chunk_count`. If storage cannot be read, the endpoint returns HTTP 503.
+
+### Read-only repository inspection
+
+These endpoints expose data from an indexed repository without accepting absolute paths:
+
+- `GET /repositories/{repo_name}/files` lists indexed Python files.
+- `GET /repositories/{repo_name}/file?path=...` returns one UTF-8 Python source file from the repository.
+- `GET /repositories/{repo_name}/graph` returns the repository-local, file-level import graph.
+- `GET /repositories/{repo_name}/suggestions` returns up to six question prompts based on indexed symbols.
+
 ### Local frontend development
 
-The API allows browser requests from the exact Vite development origin `http://localhost:5173`. When a Vite frontend is added, configure its API URL through `VITE_API_BASE_URL` (for example, `http://localhost:8000`) rather than hard-coding the backend URL in components. No frontend application or Vite configuration is included yet.
+The React/Vite frontend lives in `frontend/`. Start the API as described below, then open a second PowerShell terminal from the repository root:
+
+```powershell
+cd frontend
+npm ci
+npm run dev -- --host 127.0.0.1
+```
+
+Open `http://localhost:5173`. During Vite development, requests use the same-origin `/api` proxy to `http://localhost:8000`. Set `VITE_API_BASE_URL` to override the API URL when needed; direct browser requests to the API are allowed only from `http://localhost:5173`. The Layer 2 carousel also reads public repositories from `KAIFALIKHAN-RGB` (override with `VITE_GITHUB_OWNER`); those public GitHub projects are not local indexes and must be indexed locally before they can be queried.
+
+To import a public GitHub repository in Layer 3 (“Ask & Understand”), paste a URL such as `https://github.com/owner/repository` into the “Import a public GitHub repository” field and select “Import and index”. The API clones a copy into `data/imported_repositories/` on the local machine and indexes it there; the repository is then selected automatically for questions. Importing requires the `git` command on the API server PATH and network access to GitHub. Private repositories are not supported.
 
 ### `DELETE /repositories/{repo_name}`
 
-Removes a repository from the application. The endpoint deletes its ChromaDB chunks, index state, repository registration, and saved repository path.
+Removes a repository from the application. Deletion removes its active and obsolete ChromaDB generations, exported chunks, file hashes, index status, repository registration, and saved path. For repositories imported from GitHub, deletion also removes the managed clone under `data/imported_repositories/` and the import record. Local repositories that were indexed from a user folder are never deleted from disk. A durable deletion marker hides the repository from queries while cleanup is in progress; if a cleanup step fails, API startup retries it safely.
 
 Successful response:
 
@@ -220,6 +297,29 @@ Successful response:
 ```
 
 An unknown repository returns HTTP 404. Deletion failures return HTTP 500 with a `detail` message.
+
+## Public demo deployment
+
+`Dockerfile` builds one container that serves the React frontend and the API from the same origin. The image preloads this project as the demo repository by running `scripts/build_demo_index.py` during the build. The deployment image uses ChromaDB's ONNX `all-MiniLM-L6-v2` embeddings (`CODEBASE_EMBEDDING_BACKEND=onnx`) instead of PyTorch so it fits small free-tier memory limits. Local runs keep the default Sentence Transformers backend.
+
+The repository includes a `render.yaml` blueprint for Render Free:
+
+1. Push the repository to GitHub.
+2. In Render, choose **New → Blueprint**, select the GitHub repository, and apply `render.yaml`.
+3. Add `GEMINI_API_KEY` as a secret environment variable in the service settings.
+4. Deploy. Render gives a public HTTPS URL such as `https://codebase-rag-system.onrender.com`.
+
+Public mode behavior (`CODEBASE_PUBLIC_MODE=true`):
+
+- The server binds to `0.0.0.0` and uses the `PORT` environment variable (default `8000`).
+- The loopback-only request check is skipped so the hosting proxy can forward requests.
+- The built frontend is served at `/`, and unknown non-API GET paths return the frontend index.
+- Question endpoints are rate limited per visitor: `CODEBASE_RATE_LIMIT_PER_MINUTE` (default `10`) for `/query` and `/query/universal`, and `CODEBASE_IMPORT_RATE_LIMIT_PER_10_MINUTES` (default `3`) for `/repositories/import`.
+- Only one GitHub import can run at a time, and `POST /index`, `DELETE /repositories/{repo_name}`, and `agent: true` are disabled.
+- Imported repositories live on the container's temporary disk and are lost when the service restarts or sleeps. The preloaded demo repository is part of the image and always returns after a restart.
+- Render Free sleeps after 15 minutes without traffic, wakes in about one minute, and has 512 MB RAM and 0.1 CPU. Run a single worker. There is no login; the rate limits are the only protection for the Gemini key.
+
+The frontend production build calls the API on the same origin by default. Set `VITE_API_BASE_URL` at build time only when the frontend and API are hosted on different domains. For a local production-style preview, build with `VITE_API_BASE_URL=http://localhost:8000`.
 
 ## Windows PowerShell setup
 
@@ -258,17 +358,32 @@ Alternatively, create a local `.env` file in the repository root:
 GEMINI_API_KEY=your-api-key
 ```
 
-Do not commit API keys or machine-specific environment files.
+Do not commit API keys or machine-specific environment files. Copy `.env.example` to `.env` and fill in your own values.
 
 ## Run the application
 
-Start the FastAPI service with Uvicorn:
+Start the FastAPI service with the local-only Uvicorn entry point:
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn src.api.app:app --reload
+.\.venv\Scripts\python.exe -m src.api.server
 ```
 
-The service exposes the routes documented above. The project does not define a deployment URL in the repository.
+The server binds to `127.0.0.1`. The API also rejects non-loopback requests;
+CORS settings do not provide authentication. The project does not define a
+deployment URL in the repository.
+
+`POST /index` accepts paths inside the project root by default. To index
+repositories elsewhere, set `CODEBASE_ALLOWED_REPOSITORY_ROOTS` to a
+platform-separated list of existing directories before starting the API. On
+Windows, separate roots with semicolons:
+
+```powershell
+$env:CODEBASE_ALLOWED_REPOSITORY_ROOTS = "C:\Users\you\source;D:\work"
+```
+
+Requested roots and indexed files are canonicalized before use. Paths outside
+the configured roots and file symlinks that resolve outside a repository are
+rejected.
 
 For a simple command-line indexing run, `main.py` accepts an optional repository path and defaults to `sample_repo`:
 
@@ -298,7 +413,9 @@ Run a focused test module:
 .\.venv\Scripts\python.exe -m pytest tests\test_retriever.py
 ```
 
-The repository also contains retrieval and graph benchmark scripts under `tests`. These are evaluation scripts, not API endpoints.
+The repository also contains retrieval and graph benchmark scripts under `tests`. These are evaluation scripts, not API endpoints, and they are run manually rather than by pytest.
+
+GitHub Actions runs the backend test suite, frontend production build, and frontend lint on pushes to `main` and on pull requests.
 
 ## Implemented, experimental, and planned work
 
@@ -313,24 +430,30 @@ The repository also contains retrieval and graph benchmark scripts under `tests`
 - Vector retrieval with thresholding and deterministic ranking
 - Structured context construction
 - Gemini-based grounded answer generation
-- FastAPI indexing, querying, health, status, listing, and deletion endpoints
-- Pytest-based unit and integration coverage
+- FastAPI indexing, scoped querying, universal querying, health, status, listing, details, and deletion endpoints
+- Read-only repository file, import graph, and symbol suggestion endpoints
+- Experimental bounded ReAct agent (`agent: true`) and optional graph-aware retrieval (`retrieval_mode: "graph"`)
+- React/Vite frontend for grounded answers, code inspection, and architecture views
+- Pytest unit and integration coverage
+- Standalone retrieval-quality benchmark scripts
 
 ### Experimental and on hold
 
 The repository contains an import-graph implementation and an optional graph-aware retriever. It can expand candidates through imported files and dependents, merge candidates, and rank them using existing retrieval scores when available.
 
-Graph-aware retrieval is currently experimental and on hold. It is not enabled for normal API queries, and the current benchmark does not demonstrate an accuracy, MRR, Hit@K, or context-recall improvement over vector-only retrieval. It remains available as an explicit Python pipeline option with `graph_aware=True` for further relationship-focused evaluation.
+Graph-aware retrieval is experimental. It is not the default query mode, and the current benchmark does not demonstrate an accuracy, MRR, Hit@K, or context-recall improvement over vector-only retrieval. It remains available through the Python pipeline with `graph_aware=True` or through the API with `"retrieval_mode": "graph"` for relationship-focused evaluation.
 
 ### Future plans
 
-Potential future work includes broader relationship-focused evaluation, improved API controls for explicitly selecting retrieval modes, and additional production hardening. These are plans, not currently implemented features.
+Potential future work includes broader relationship-focused evaluation, consistent chunk citations for agent mode, and additional production hardening. These are plans, not currently implemented features.
 
 ## Project layout
 
 ```text
 Codebase-RAG-System/
 ├── data/                    # Persistent local index and repository state
+├── docs/                    # Screenshots and supporting project assets
+├── frontend/                # React/Vite user interface
 ├── src/
 │   ├── api/                 # FastAPI application and schemas
 │   ├── chunking/            # AST-derived semantic chunks
@@ -349,6 +472,7 @@ Codebase-RAG-System/
 ├── rag_pipeline_demo.py     # Interactive pipeline demo
 ├── requirements.txt         # Runtime dependencies
 ├── requirements-dev.txt     # Development and test dependencies
+├── .env.example             # Environment variable template
 ├── pytest.ini               # Pytest discovery configuration
 └── README.md
 ```
@@ -360,5 +484,8 @@ Codebase-RAG-System/
 - Gemini answer generation requires a configured API key and network access to the Google GenAI service.
 - The API has no authentication or authorization layer in the implemented code.
 - Indexing is performed as a background task, but no persistent job queue is implemented.
+- Repository locks, active-generation manifests, and deletion recovery assume one local API process. Run Uvicorn with a single worker; distributed locking is not implemented.
+- Legacy absolute-path hashes are removed only when the canonical repository root is known. If an older command-line index has no saved root, deletion stays pending until the path is registered; the system will not guess and risk removing another repository's hashes.
 - Graph-aware retrieval has not demonstrated a benefit in the current benchmark and is not part of the default query path.
-- No deployment configuration or hosted service URL is provided by this repository.
+- The public demo has no login. Rate limits reduce Gemini key abuse but do not replace authentication.
+- The public demo runs with ephemeral storage. Only the preloaded demo repository is guaranteed after a restart.

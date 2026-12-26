@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import nullcontext
+from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -8,19 +10,40 @@ from fastapi.testclient import TestClient
 from src.api.app import get_repo_lock, health, run_indexing_task
 from src.utils.index_status import set_index_status
 from src.utils import index_status as index_status_module
+from src.utils import repository_indexes
+from src.utils import repository_lock
+from src.storage import storage_lock
 from src.indexing import indexer
+from src.embeddings import embedder
+from src.storage import chroma_store
 from src.storage.storage_lock import storage_access
 
 from src.api.app import app
 
 
-client = TestClient(app)
+client = TestClient(
+    app,
+    base_url="http://localhost",
+    client=("127.0.0.1", 50000),
+)
 
 
 @pytest.fixture(autouse=True)
 def isolate_persisted_index_status(tmp_path, monkeypatch):
     monkeypatch.setattr(index_status_module, "STATUS_FILE", tmp_path / "index_status.json")
     monkeypatch.setattr(index_status_module, "LOCK_FILE", tmp_path / "index_status.lock")
+    monkeypatch.setattr(
+        repository_indexes,
+        "MANIFEST_FILE",
+        tmp_path / "repository_indexes.json",
+    )
+    monkeypatch.setattr(
+        repository_indexes,
+        "LOCK_FILE",
+        tmp_path / "repository_indexes.lock",
+    )
+    monkeypatch.setattr(repository_lock, "LOCK_DIR", str(tmp_path / "repository_locks"))
+    monkeypatch.setattr(storage_lock, "LOCK_FILE", str(tmp_path / "chroma_storage.lock"))
     index_status_module.index_status.clear()
     index_status_module.index_status_records.clear()
     yield
@@ -59,6 +82,83 @@ def test_query_rejects_missing_repository():
     response = client.post(
         "/query",
         json={"query": "What does the code do?"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_query_defaults_to_vector_retrieval_mode():
+    expected = {
+        "answer": "The function adds two numbers.",
+        "sources": [],
+        "repository": "sample_repo",
+    }
+
+    with (
+        patch("src.api.app.load_repositories", return_value=["sample_repo"]),
+        patch("src.api.app.run_rag_pipeline", return_value=expected) as pipeline,
+    ):
+        response = client.post(
+            "/query",
+            json={"query": "What does add do?", "repository": "sample_repo"},
+        )
+
+    assert response.status_code == 200
+    pipeline.assert_called_once_with("What does add do?", "sample_repo")
+
+
+def test_query_accepts_graph_retrieval_mode_and_reports_graph_sources():
+    expected = {
+        "answer": "The function adds two numbers.",
+        "sources": [
+            {
+                "code": "def helper(): return 1",
+                "metadata": {
+                    "repository": "sample_repo",
+                    "file_path": "src/helper.py",
+                },
+                "distance": 0.2,
+                "similarity": 80.0,
+                "ranking_score": 83.0,
+                "source_origin": "graph",
+            }
+        ],
+        "repository": "sample_repo",
+        "retrieval_time_ms": 4.0,
+        "retrieval_mode": "graph",
+        "retrieval_fallback": None,
+    }
+
+    with (
+        patch("src.api.app.load_repositories", return_value=["sample_repo"]),
+        patch("src.api.app.run_rag_pipeline", return_value=expected) as pipeline,
+    ):
+        response = client.post(
+            "/query",
+            json={
+                "query": "What does add do?",
+                "repository": "sample_repo",
+                "retrieval_mode": "graph",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["sources"][0]["source_origin"] == "graph"
+    pipeline.assert_called_once_with(
+        "What does add do?",
+        "sample_repo",
+        graph_aware=True,
+    )
+
+
+def test_query_rejects_unknown_retrieval_mode():
+    response = client.post(
+        "/query",
+        json={
+            "query": "What does the code do?",
+            "repository": "sample_repo",
+            "retrieval_mode": "rerank",
+        },
     )
 
     assert response.status_code == 422
@@ -111,6 +211,34 @@ def test_query_returns_pipeline_result():
         "What does add do?",
         "sample_repo",
     )
+
+
+def test_query_holds_repository_lock_while_reading_generation(monkeypatch):
+    entered = False
+
+    class TrackedLock:
+        def __enter__(self):
+            nonlocal entered
+            entered = True
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("src.api.app.get_repo_lock", lambda name: TrackedLock())
+    monkeypatch.setattr("src.api.app.load_repositories", lambda: ["sample_repo"])
+
+    def pipeline(query, repository):
+        assert entered
+        return {"answer": "grounded", "sources": [], "retrieval_time_ms": 1.0}
+
+    monkeypatch.setattr("src.api.app.run_rag_pipeline", pipeline)
+    response = client.post(
+        "/query",
+        json={"query": "where is it", "repository": "sample_repo"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "grounded"
 
 
 def test_query_can_opt_into_react_agent(monkeypatch):
@@ -231,6 +359,7 @@ def test_query_exposes_typed_retrieval_sources_and_timing():
         "distance": 0.2,
         "similarity": 80.0,
         "ranking_score": 83.0,
+        "source_origin": "vector",
     }
     with (
         patch("src.api.app.load_repositories", return_value=["sample_repo"]),
@@ -282,42 +411,106 @@ def test_query_returns_500_when_pipeline_fails():
     
 
 def test_health_returns_healthy_when_chromadb_is_available():
-    mock_collection = patch(
-        "src.api.app.get_collection"
-    )
-
-    with mock_collection as mock_get_collection:
-        mock_get_collection.return_value.count.return_value = 10
-
+    with (
+        patch("src.api.app.check_connection") as check_connection,
+        patch("src.api.app.get_model_status", return_value="not_loaded"),
+    ):
         response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {
         "status": "healthy",
+        "api": "available",
         "chromadb": "connected",
+        "embedding_model": "not_loaded",
     }
+    check_connection.assert_called_once_with()
 
 
 def test_health_returns_503_when_chromadb_fails():
     with patch(
-        "src.api.app.get_collection",
+        "src.api.app.check_connection",
         side_effect=RuntimeError("ChromaDB unavailable"),
-    ):
+    ), patch("src.api.app.get_model_status", return_value="unavailable"):
         response = client.get("/health")
 
     assert response.status_code == 503
-    assert response.json()["detail"] == "ChromaDB unavailable."
+    assert response.json() == {
+        "status": "degraded",
+        "api": "available",
+        "chromadb": "unavailable",
+        "embedding_model": "unavailable",
+        "detail": "ChromaDB unavailable.",
+    }
 
 
-def test_health_count_waits_for_shared_storage_access():
+def test_health_does_not_require_a_code_chunks_collection():
+    with (
+        patch("src.api.app.check_connection") as check_connection,
+        patch("src.api.app.get_model_status", return_value="not_loaded"),
+        patch(
+            "src.storage.chroma_store.get_existing_collection_unlocked",
+            side_effect=AssertionError("health must not open a collection"),
+        ) as get_collection,
+    ):
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["chromadb"] == "connected"
+    assert response.json()["embedding_model"] == "not_loaded"
+    check_connection.assert_called_once_with()
+    get_collection.assert_not_called()
+
+
+def test_app_import_does_not_load_model_or_open_chroma_collection():
+    assert not embedder.is_model_loaded()
+    assert chroma_store.client is None
+    assert chroma_store.collection is None
+
+
+def test_health_reports_unavailable_model_without_failing_chroma_health():
+    with (
+        patch("src.api.app.check_connection"),
+        patch("src.api.app.get_model_status", return_value="unavailable"),
+    ):
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "healthy",
+        "api": "available",
+        "chromadb": "connected",
+        "embedding_model": "unavailable",
+    }
+
+
+def test_non_loopback_clients_are_rejected():
+    remote_client = TestClient(
+        app,
+        base_url="http://localhost",
+        client=("192.0.2.10", 50000),
+        headers={"X-Forwarded-For": "127.0.0.1"},
+    )
+
+    response = remote_client.get("/")
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "This API accepts local connections only."
+
+
+def test_health_connectivity_check_waits_for_shared_storage_access():
     entered = Event()
     release = Event()
     counted = Event()
-    collection = MagicMock()
-    collection.count.side_effect = lambda: counted.set()
-
     async def call_health():
-        with patch("src.api.app.get_collection", return_value=collection):
+        def check_connection():
+            with storage_access():
+                counted.set()
+
+        with (
+            patch("src.api.app.check_connection", side_effect=check_connection),
+            patch("src.api.app.get_model_status", return_value="not_loaded"),
+        ):
             await health()
 
     def hold_storage():
@@ -339,32 +532,70 @@ def test_health_count_waits_for_shared_storage_access():
     assert counted.is_set()
 
 
-def test_index_rejects_invalid_repository_path():
-    with patch("src.api.app.os.path.exists", return_value=False):
-        response = client.post(
-            "/index",
-            json={"repo_path": "C:/does/not/exist"},
-        )
+def test_index_rejects_invalid_repository_path(tmp_path):
+    response = client.post(
+        "/index",
+        json={"repo_path": str(tmp_path / "does-not-exist")},
+    )
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid repository path."
 
 
-def test_index_rejects_existing_file_path_without_scheduling_task():
+def test_index_rejects_existing_file_path_without_scheduling_task(tmp_path):
+    file_path = tmp_path / "not_a_repository.py"
+    file_path.write_text("value = 1\n", encoding="utf-8")
     with (
-        patch("src.api.app.os.path.exists", return_value=True),
-        patch("src.api.app.os.path.isdir", return_value=False),
         patch("src.api.app.save_repository_path") as mock_save_path,
         patch("src.api.app.run_indexing_task") as mock_task,
     ):
         response = client.post(
             "/index",
-            json={"repo_path": "C:/files/not_a_repository.txt"},
+            json={"repo_path": str(file_path)},
         )
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid repository path."
     mock_save_path.assert_not_called()
+    mock_task.assert_not_called()
+
+
+def test_index_rejects_paths_outside_allowed_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", "")
+
+    with (
+        patch("src.api.app.save_repository_path") as mock_save_path,
+        patch("src.api.app.run_indexing_task") as mock_task,
+    ):
+        response = client.post("/index", json={"repo_path": str(Path.home())})
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Repository path is outside the configured allowed roots."
+    )
+    mock_save_path.assert_not_called()
+    mock_task.assert_not_called()
+
+
+def test_index_rejects_repository_symlink_that_resolves_outside_allowed_roots(
+    tmp_path,
+    monkeypatch,
+):
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    outside_repo = tmp_path / "outside" / "repo"
+    outside_repo.mkdir(parents=True)
+    linked_repo = allowed_root / "linked-repo"
+    try:
+        linked_repo.symlink_to(outside_repo, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("This Windows environment does not permit directory symlinks.")
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", str(allowed_root))
+
+    with patch("src.api.app.run_indexing_task") as mock_task:
+        response = client.post("/index", json={"repo_path": str(linked_repo)})
+
+    assert response.status_code == 403
     mock_task.assert_not_called()
 
 
@@ -374,11 +605,12 @@ def test_index_rejects_missing_repo_path():
     assert response.status_code == 422
 
 
-def test_index_starts_background_task_for_valid_repository(tmp_path):
+def test_index_starts_background_task_for_valid_repository(tmp_path, monkeypatch):
     from unittest.mock import patch
 
     repo_path = tmp_path / "sample_repo"
     repo_path.mkdir()
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", str(tmp_path))
 
     with (
         patch("src.api.app.os.path.exists", return_value=True),
@@ -408,9 +640,10 @@ def test_index_starts_background_task_for_valid_repository(tmp_path):
     mock_save_path.assert_called_once_with("sample_repo", str(repo_path))
 
 
-def test_index_rejects_duplicate_active_indexing(tmp_path):
+def test_index_rejects_duplicate_active_indexing(tmp_path, monkeypatch):
     repo_path = tmp_path / "sample_repo"
     repo_path.mkdir()
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", str(tmp_path))
     set_index_status("sample_repo", "indexing")
 
     try:
@@ -466,6 +699,17 @@ def test_app_startup_recovers_interrupted_index_status():
         assert index_status_module.get_index_status("startup_running") == "failed"
         assert index_status_module.get_index_status("startup_completed") == "completed"
         assert index_status_module.get_index_status("startup_failed") == "failed"
+
+
+def test_app_startup_retries_durable_repository_deletion(monkeypatch):
+    repository_indexes.mark_deleting("startup_deleting")
+    monkeypatch.setattr("src.api.app.recover_repository_generations", lambda: None)
+    monkeypatch.setattr("src.api.app.get_repo_lock", lambda name: nullcontext())
+    with patch("src.api.app._finish_repository_deletion") as finish_deletion:
+        with TestClient(app):
+            pass
+
+    finish_deletion.assert_called_once_with("startup_deleting")
 
 
 def test_repositories_returns_repository_list():
@@ -549,6 +793,65 @@ def test_repository_listing_contract_is_unchanged():
     assert response.json() == {"repositories": ["repo-a"]}
 
 
+def test_repository_details_returns_live_counts_and_index_status():
+    with (
+        patch("src.api.app.load_repositories", return_value=["usable", "empty"]),
+        patch("src.api.app.get_repository_chunk_count", side_effect=[12, 0]),
+        patch("src.api.app.get_repository_file_count", side_effect=[3, 0]),
+        patch("src.api.app.load_repository_state", side_effect=[{}, {}]),
+        patch("src.api.app.get_index_status", side_effect=["completed", "not_found"]),
+    ):
+        response = client.get("/repositories/details")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "repositories": [
+            {
+                "repository": "usable",
+                "registered": True,
+                "index_usable": True,
+                "status": "completed",
+                "file_count": 3,
+                "chunk_count": 12,
+            },
+            {
+                "repository": "empty",
+                "registered": True,
+                "index_usable": False,
+                "status": "not_found",
+                "file_count": 0,
+                "chunk_count": 0,
+            },
+        ]
+    }
+
+
+def test_repository_details_returns_503_for_storage_errors():
+    with (
+        patch("src.api.app.load_repositories", return_value=["repo-a"]),
+        patch(
+            "src.api.app.get_repository_chunk_count",
+            side_effect=LookupError("collection missing"),
+        ),
+    ):
+        response = client.get("/repositories/details")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Repository storage unavailable."
+
+
+def test_repository_details_returns_empty_list_without_opening_storage():
+    with (
+        patch("src.api.app.load_repositories", return_value=[]),
+        patch("src.api.app.get_repository_chunk_count") as chunk_count,
+    ):
+        response = client.get("/repositories/details")
+
+    assert response.status_code == 200
+    assert response.json() == {"repositories": []}
+    chunk_count.assert_not_called()
+
+
 def test_cors_preflight_allows_configured_vite_origin():
     response = client.options(
         "/query",
@@ -595,10 +898,8 @@ def test_delete_repository_success():
             return_value=["sample_repo"],
         ),
         patch("src.api.app.get_repo_lock"),
-        patch("src.api.app.delete_chunks_by_repository") as mock_chunks,
-        patch("src.api.app.delete_repository_state") as mock_state,
-        patch("src.api.app.delete_repository") as mock_repo,
-        patch("src.api.app.delete_repository_path") as mock_path,
+        patch("src.api.app.repository_indexes.mark_deleting") as mock_mark,
+        patch("src.api.app._finish_repository_deletion") as mock_finish,
         patch("src.api.app.get_index_status", return_value="completed"),
         patch("src.api.app.clear_index_status") as mock_clear_status,
     ):
@@ -609,11 +910,8 @@ def test_delete_repository_success():
         "success": True,
         "message": "Repository 'sample_repo' deleted successfully.",
     }
-    mock_chunks.assert_called_once_with("sample_repo")
-    mock_state.assert_called_once_with("sample_repo")
-    mock_repo.assert_called_once_with("sample_repo")
-    mock_path.assert_called_once_with("sample_repo")
-    mock_clear_status.assert_called_once_with("sample_repo")
+    mock_mark.assert_called_once_with("sample_repo")
+    mock_finish.assert_called_once_with("sample_repo")
 
 
 def test_delete_rejects_queued_indexing_and_preserves_status():
@@ -640,8 +938,9 @@ def test_delete_rejects_newly_queued_repository_before_persistent_membership():
     mock_chunks.assert_not_called()
 
 
-def test_run_indexing_task_skips_deleted_queued_work(tmp_path):
+def test_run_indexing_task_skips_deleted_queued_work(tmp_path, monkeypatch):
     from src.api.app import run_indexing_task
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", str(tmp_path))
 
     with (
         patch("src.api.app.get_repo_lock"),
@@ -657,6 +956,7 @@ def test_run_indexing_task_does_not_restore_failed_after_deletion(
     tmp_path,
     monkeypatch,
 ):
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", str(tmp_path))
     statuses = {"sample_repo": "queued"}
     lock = MagicMock()
 
@@ -689,7 +989,7 @@ def test_delete_repository_returns_500_on_failure():
         ),
         patch("src.api.app.get_repo_lock"),
         patch(
-            "src.api.app.delete_chunks_by_repository",
+            "src.api.app._finish_repository_deletion",
             side_effect=RuntimeError("Delete failed"),
         ),
     ):
@@ -722,9 +1022,10 @@ def test_query_rejects_query_longer_than_max_length():
 
     assert response.status_code == 422
 
-def test_index_returns_409_when_repository_name_conflicts(tmp_path):
+def test_index_returns_409_when_repository_name_conflicts(tmp_path, monkeypatch):
     repo_path = tmp_path / "sample_repo"
     repo_path.mkdir()
+    monkeypatch.setenv("CODEBASE_ALLOWED_REPOSITORY_ROOTS", str(tmp_path))
 
     with (
         patch("src.api.app.os.path.exists", return_value=True),

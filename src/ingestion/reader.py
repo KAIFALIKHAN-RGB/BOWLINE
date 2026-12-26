@@ -1,9 +1,7 @@
-from pathlib import Path
+from src.ingestion.paths import resolve_file_within_repository
 
-def read_python_file(file_path):
-  """Reads the content of a Python file and returns it as a string."""
 
-  with open(file_path, 'r', encoding='utf-8') as file:
-    code = file.read()
-
-  return code
+def read_python_file(file_path, repository_root):
+    """Read a Python source file after independently checking containment."""
+    safe_path = resolve_file_within_repository(file_path, repository_root)
+    return safe_path.read_text(encoding="utf-8")

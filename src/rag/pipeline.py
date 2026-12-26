@@ -1,6 +1,12 @@
+import time
+
 from src.retrieval.retriever import search
 from src.generation.context_builder import build_context
-from src.generation.llm_client import generate_answer
+from src.generation.llm_client import generate_answer, generate_repository_overview
+from src.rag.repository_overview import (
+    build_repository_overview,
+    is_repository_overview_question,
+)
 from src.relationships.import_graph import build_import_graph
 from src.retrieval.graph_aware_retriever import graph_aware_search
 from src.utils.repository_paths import get_repository_path
@@ -22,11 +28,37 @@ def run_rag_pipeline(
     if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
 
+    # Whole-repository overview questions use repository structure as evidence.
+    if repository and is_repository_overview_question(question):
+        overview_started_at = time.perf_counter()
+        try:
+            overview = build_repository_overview(repository)
+        except Exception:
+            overview = None
+        if overview and overview["sources"]:
+            answer = generate_repository_overview(
+                question,
+                overview["context"],
+                repository,
+            )
+            return {
+                "answer": answer,
+                "sources": overview["sources"],
+                "retrieval_time_ms": round(
+                    (time.perf_counter() - overview_started_at) * 1000, 2
+                ),
+                "retrieval_mode": "vector",
+                "retrieval_fallback": None,
+            }
+
     # Step 1: Retrieve relevant code chunks
     if graph_aware and repository:
         repository_path = get_repository_path(repository)
     else:
         repository_path = None
+
+    retrieval_mode = "vector"
+    retrieval_fallback = None
 
     if graph_aware and repository_path:
         try:
@@ -40,6 +72,7 @@ def run_rag_pipeline(
                 k=k,
                 threshold=threshold,
             )
+            retrieval_mode = "graph"
         except Exception:
             retrieval_output = search(
                 query=question,
@@ -47,6 +80,15 @@ def run_rag_pipeline(
                 k=k,
                 threshold=threshold,
             )
+            retrieval_fallback = "graph_retrieval_failed"
+    elif graph_aware:
+        retrieval_output = search(
+            query=question,
+            repository=repository,
+            k=k,
+            threshold=threshold,
+        )
+        retrieval_fallback = "repository_path_unavailable"
     else:
         retrieval_output = search(
             query=question,
@@ -56,13 +98,24 @@ def run_rag_pipeline(
         )
 
     retrieved_chunks = retrieval_output["results"]
+    if retrieval_mode == "graph":
+        retrieved_chunks = [
+            (
+                chunk
+                if "source_origin" in chunk
+                else {**chunk, "source_origin": "vector"}
+            )
+            for chunk in retrieved_chunks
+        ]
 
     # Step 2: Stop if no relevant code was found
     if not retrieved_chunks:
         return {
             "answer": "No relevant code chunks found.",
             "sources": [],
-            "retrieval_time_ms": retrieval_output["retrieval_time_ms"]
+            "retrieval_time_ms": retrieval_output["retrieval_time_ms"],
+            "retrieval_mode": retrieval_mode,
+            "retrieval_fallback": retrieval_fallback,
         }
 
     # Step 3: Build structured context for the LLM
@@ -75,5 +128,7 @@ def run_rag_pipeline(
     return {
         "answer": answer,
         "sources": retrieved_chunks,
-        "retrieval_time_ms": retrieval_output["retrieval_time_ms"]
+        "retrieval_time_ms": retrieval_output["retrieval_time_ms"],
+        "retrieval_mode": retrieval_mode,
+        "retrieval_fallback": retrieval_fallback,
     }

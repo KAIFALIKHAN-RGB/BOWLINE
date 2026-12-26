@@ -162,14 +162,15 @@ def test_results_are_limited_to_k():
         k=2,
     )
 
-    assert len(result["results"]) == 2
+    assert len(result["results"]) == 3
     assert [
         item["metadata"]["file_path"]
         for item in result["results"]
-    ] == ["src/utils.py", "src/helper.py"]
+    ] == ["src/main.py", "src/utils.py", "src/helper.py"]
+    assert len(result["graph_results"]) == 1
 
 
-def test_combined_candidates_are_ranked_by_existing_score():
+def test_vector_results_keep_original_order_and_graph_results_are_supplemental():
     seed = chunk("src/main.py", ranking_score=10)
     imported = chunk("src/utils.py", ranking_score=20)
 
@@ -183,7 +184,9 @@ def test_combined_candidates_are_ranked_by_existing_score():
     assert [
         item["metadata"]["file_path"]
         for item in result["results"]
-    ] == ["src/utils.py", "src/main.py"]
+    ] == ["src/main.py", "src/utils.py"]
+    assert result["vector_results"] == [seed, imported]
+    assert result["graph_results"] == []
 
 
 def test_missing_scores_preserve_stable_order_without_fabricating_scores():
@@ -215,6 +218,7 @@ def test_no_related_files_returns_vector_results():
     )
 
     assert result["results"] == [seed]
+    assert result["graph_results"] == []
 
 
 def test_empty_query_returns_empty():

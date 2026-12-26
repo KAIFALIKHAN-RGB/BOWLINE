@@ -2,6 +2,7 @@ import logging
 import json
 from unittest.mock import MagicMock
 from threading import Event, Thread
+import pytest
 
 from src.indexing import indexer
 from src.storage.storage_lock import storage_access
@@ -15,17 +16,25 @@ def test_indexing_reports_summary_through_logging_without_stdout(
     tmp_path,
 ):
     monkeypatch.setattr(indexer, "load_python_file", lambda path: [])
+    monkeypatch.setattr(indexer, "save_repository_path", lambda name, root: None)
+    monkeypatch.setattr(indexer, "load_repository_state", lambda name, root=None: {})
     monkeypatch.setattr(
         indexer,
-        "load_schema_version",
-        lambda: indexer.SCHEMA_VERSION,
+        "get_repository_chunks",
+        lambda name: {"documents": [], "metadatas": [], "embeddings": []},
     )
-    monkeypatch.setattr(indexer, "load_repository_state", lambda name: {})
+    monkeypatch.setattr(
+        indexer,
+        "create_repository_generation",
+        lambda name: ("staging", MagicMock()),
+    )
+    monkeypatch.setattr(indexer, "commit_repository_generation", lambda *args: None)
+    monkeypatch.setattr(indexer, "cleanup_retired_generations", lambda name: None)
     monkeypatch.setattr(indexer, "save_chunks", lambda chunks, path: None)
     monkeypatch.setattr(
         indexer,
         "save_repository_state",
-        lambda name, state: None,
+        lambda name, state, root=None: None,
     )
     monkeypatch.setattr(indexer, "save_repository", lambda name: None)
 
@@ -90,44 +99,30 @@ def test_indexer_uses_shared_repository_lock(monkeypatch, tmp_path):
     lock.__exit__.assert_called_once()
 
 
-def test_schema_reset_boundary_blocks_other_storage_access(monkeypatch, tmp_path):
-    from src.storage import chroma_store
-
-    previous_generation = chroma_store.get_storage_generation()
-    reset_entered = Event()
-    release_reset = Event()
-    storage_operation_entered = Event()
-
-    def reset():
-        reset_entered.set()
-        release_reset.wait(timeout=2)
-
-    def storage_operation():
-        with storage_access():
-            storage_operation_entered.set()
-
+def test_schema_mismatch_never_resets_shared_database(monkeypatch, tmp_path):
     monkeypatch.setattr(indexer, "load_python_file", lambda path: [])
-    monkeypatch.setattr(indexer, "load_schema_version", lambda: None)
-    monkeypatch.setattr(indexer, "reset_database_unlocked", reset)
-    monkeypatch.setattr(indexer, "save_schema_version", lambda: None)
-    monkeypatch.setattr(indexer.os.path, "exists", lambda path: False)
+    monkeypatch.setattr(indexer, "save_repository_path", lambda name, root: None)
+    monkeypatch.setattr(indexer, "load_repository_state", lambda name, root=None: {})
+    monkeypatch.setattr(
+        indexer,
+        "get_repository_chunks",
+        lambda name: {"documents": [], "metadatas": [], "embeddings": []},
+    )
+    monkeypatch.setattr(
+        indexer,
+        "create_repository_generation",
+        lambda name: ("staging", MagicMock()),
+    )
+    monkeypatch.setattr(indexer, "commit_repository_generation", lambda *args: None)
+    monkeypatch.setattr(indexer, "cleanup_retired_generations", lambda name: None)
+    monkeypatch.setattr(
+        indexer,
+        "reset_database_unlocked",
+        lambda: pytest.fail("indexing must not reset the shared database"),
+        raising=False,
+    )
     monkeypatch.setattr(indexer, "save_chunks", lambda chunks, path: None)
-    monkeypatch.setattr(indexer, "save_repository_state", lambda name, state: None)
+    monkeypatch.setattr(indexer, "save_repository_state", lambda name, state, root=None: None)
     monkeypatch.setattr(indexer, "save_repository", lambda name: None)
 
-    indexing = Thread(
-        target=indexer._run_indexing,
-        args=(str(tmp_path), "repo-a"),
-    )
-    storage = Thread(target=storage_operation)
-    indexing.start()
-    assert reset_entered.wait(timeout=2)
-    storage.start()
-    assert not storage_operation_entered.wait(timeout=0.1)
-
-    release_reset.set()
-    indexing.join(timeout=2)
-    storage.join(timeout=2)
-
-    assert storage_operation_entered.is_set()
-    monkeypatch.setattr(chroma_store, "_storage_generation", previous_generation)
+    indexer._run_indexing(str(tmp_path), "repo-a")

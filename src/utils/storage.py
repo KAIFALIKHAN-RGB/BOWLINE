@@ -40,3 +40,13 @@ def save_chunks(chunks, output_path):
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
+
+
+def delete_repository_chunks(repository_name):
+    """Remove the generated chunk export for one repository, if present."""
+    output = repository_chunks_path(repository_name)
+    try:
+        output.unlink()
+    except FileNotFoundError:
+        return False
+    return True
