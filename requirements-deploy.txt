@@ -5,6 +5,8 @@ chromadb==1.5.9
 fastapi==0.141.1
 filelock==3.29.7
 google-genai==2.11.0
+# chromadb's ONNX embedder uses Tokenizer.enable_truncation, removed in newer tokenizers.
+tokenizers==0.22.2
 pydantic==2.13.4
 python-dotenv==1.2.2
 uvicorn==0.50.2
