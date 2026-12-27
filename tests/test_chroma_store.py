@@ -74,8 +74,13 @@ def test_repository_file_count_counts_distinct_files_for_repository(monkeypatch)
     monkeypatch.setattr(chroma_store, "storage_access", lambda: nullcontext())
     monkeypatch.setattr(
         chroma_store,
-        "get_existing_collection_unlocked",
-        lambda: collection,
+        "_repository_has_collection_unlocked",
+        lambda repository: True,
+    )
+    monkeypatch.setattr(
+        chroma_store,
+        "get_repository_collection_unlocked",
+        lambda repository: collection,
     )
 
     assert chroma_store.get_repository_file_count("repo-a") == 2

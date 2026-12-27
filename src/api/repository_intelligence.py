@@ -5,7 +5,7 @@ indexed Python files, their source text, and file-level import edges. They do
 not read arbitrary directories or accept absolute paths.
 """
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -52,10 +52,18 @@ def _resolve_relative_file(root: Path, file_path: str) -> Path:
     """Resolve one repository-relative Python file without escaping the root."""
 
     candidate = Path(file_path)
+    posix_candidate = PurePosixPath(file_path)
+    windows_candidate = PureWindowsPath(file_path)
     if (
         candidate.is_absolute()
-        or candidate.drive
-        or any(part == ".." for part in candidate.parts)
+        or posix_candidate.is_absolute()
+        or windows_candidate.is_absolute()
+        or windows_candidate.drive
+        or any(
+            part == ".."
+            for parsed_path in (candidate, posix_candidate, windows_candidate)
+            for part in parsed_path.parts
+        )
     ):
         raise HTTPException(
             status_code=400,

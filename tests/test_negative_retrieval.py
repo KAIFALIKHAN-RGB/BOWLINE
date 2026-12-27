@@ -35,14 +35,10 @@ def test_negative_queries_return_no_results(monkeypatch):
         ],
     )
 
+    # Inject the ephemeral collection so the test never touches the persistent
+    # Chroma store, which is empty on a fresh checkout.
     monkeypatch.setattr(retriever, "collection", collection)
-    monkeypatch.setattr(retriever, "_managed_collection", collection)
-    monkeypatch.setattr(
-        retriever,
-        "_managed_generation",
-        retriever.chroma_store.get_storage_generation(),
-    )
-    monkeypatch.setattr(retriever, "_managed_query", collection.query)
+    monkeypatch.setattr(retriever, "_managed_collection", None)
     monkeypatch.setattr(retriever, "get_embedding", lambda text: [0.1] * 384)
 
     for query in NEGATIVE_QUERIES:
