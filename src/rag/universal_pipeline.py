@@ -6,6 +6,10 @@ import time
 
 from src.generation.context_builder import build_context
 from src.generation.llm_client import generate_answer, generate_general_answer
+from src.rag.code_intelligence_router import (
+    build_code_intelligence_evidence,
+    is_code_intelligence_question,
+)
 from src.retrieval import retriever
 from src.storage.chroma_store import repository_has_chunks
 from src.utils.repositories import load_repositories
@@ -65,7 +69,7 @@ class UniversalRepositoryUnavailable(RuntimeError):
 
 
 def _intent(question: str) -> str:
-    if _REPOSITORY_CUES.search(question):
+    if _REPOSITORY_CUES.search(question) or is_code_intelligence_question(question):
         return "repository"
     if _AMBIGUOUS_QUESTION.search(question):
         return "ambiguous"
@@ -126,6 +130,30 @@ def _grounded_answer(question: str, context: str):
             if attempt == 1:
                 raise UniversalGenerationUnavailable from error
             time.sleep(0.6)
+
+
+def _repository_search(question: str, repository: str) -> dict:
+    """Use targeted code intelligence when it applies, else vector search."""
+    if is_code_intelligence_question(question):
+        try:
+            evidence = build_code_intelligence_evidence(
+                question,
+                repository,
+                k=UNIVERSAL_K_PER_REPOSITORY,
+            )
+        except Exception:
+            evidence = None
+        if evidence and evidence.get("sources"):
+            return {
+                "results": evidence["sources"][:UNIVERSAL_K_PER_REPOSITORY],
+                "retrieval_time_ms": evidence["retrieval_time_ms"],
+            }
+    return retriever.search(
+        query=question,
+        repository=repository,
+        k=UNIVERSAL_K_PER_REPOSITORY,
+        threshold=UNIVERSAL_THRESHOLD,
+    )
 
 
 def _source_repository(chunk: dict, repository: str) -> dict:
@@ -212,12 +240,7 @@ def run_universal_query(question: str, repository_choice: str | None = None) -> 
             with get_repository_lock(repository):
                 if repository not in load_repositories() or not repository_has_chunks(repository):
                     continue
-                response = retriever.search(
-                    query=question,
-                    repository=repository,
-                    k=UNIVERSAL_K_PER_REPOSITORY,
-                    threshold=UNIVERSAL_THRESHOLD,
-                )
+                response = _repository_search(question, repository)
             retrieval_time_ms += float(response.get("retrieval_time_ms", 0.0))
             chunks = [
                 _source_repository(chunk, repository)

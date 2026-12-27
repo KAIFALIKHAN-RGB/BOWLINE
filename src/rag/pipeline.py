@@ -7,6 +7,10 @@ from src.rag.repository_overview import (
     build_repository_overview,
     is_repository_overview_question,
 )
+from src.rag.code_intelligence_router import (
+    build_code_intelligence_evidence,
+    detect_code_intelligence_intents,
+)
 from src.relationships.import_graph import build_import_graph
 from src.retrieval.graph_aware_retriever import graph_aware_search
 from src.utils.repository_paths import get_repository_path
@@ -51,6 +55,24 @@ def run_rag_pipeline(
                 "retrieval_fallback": None,
             }
 
+    # Broad startup, routing, and framework questions use targeted evidence
+    # from repository source and the import graph. The vector threshold is
+    # unchanged; vector search stays the fallback when no targeted evidence
+    # exists.
+    targeted_evidence = None
+    if repository:
+        targeted_intents = detect_code_intelligence_intents(question)
+        if targeted_intents:
+            try:
+                targeted_evidence = build_code_intelligence_evidence(
+                    question,
+                    repository,
+                    k=k,
+                    intents=targeted_intents,
+                )
+            except Exception:
+                targeted_evidence = None
+
     # Step 1: Retrieve relevant code chunks
     if graph_aware and repository:
         repository_path = get_repository_path(repository)
@@ -60,7 +82,12 @@ def run_rag_pipeline(
     retrieval_mode = "vector"
     retrieval_fallback = None
 
-    if graph_aware and repository_path:
+    if targeted_evidence and targeted_evidence.get("sources"):
+        retrieval_output = {
+            "results": targeted_evidence["sources"][:k],
+            "retrieval_time_ms": targeted_evidence["retrieval_time_ms"],
+        }
+    elif graph_aware and repository_path:
         try:
             graph = build_import_graph(repository_path)
 
