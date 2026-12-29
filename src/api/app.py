@@ -345,7 +345,7 @@ class UniversalQueryResponse(BaseModel):
     response_model=QueryResponse,
     response_model_exclude_none=True,
 )
-async def query_rag(request: QueryRequest):
+def query_rag(request: QueryRequest):
 
   try:
     if request.agent and is_public_mode():
@@ -388,7 +388,7 @@ async def query_rag(request: QueryRequest):
     response_model=UniversalQueryResponse,
     response_model_exclude_none=True,
 )
-async def query_universal(request: UniversalQueryRequest):
+def query_universal(request: UniversalQueryRequest):
   try:
     return run_universal_query(request.query, repository_choice=request.repository_choice)
   except UniversalRepositoryUnavailable:

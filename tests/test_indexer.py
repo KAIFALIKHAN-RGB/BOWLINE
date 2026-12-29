@@ -126,3 +126,48 @@ def test_schema_mismatch_never_resets_shared_database(monkeypatch, tmp_path):
     monkeypatch.setattr(indexer, "save_repository", lambda name: None)
 
     indexer._run_indexing(str(tmp_path), "repo-a")
+
+
+def test_indexing_skips_files_with_invalid_python_syntax(
+    monkeypatch,
+    caplog,
+    tmp_path,
+):
+    broken = tmp_path / "broken.py"
+    broken.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    valid = tmp_path / "valid.py"
+    valid.write_text("def ok():\n    return 1\n", encoding="utf-8")
+
+    saved = {}
+    monkeypatch.setattr(indexer, "load_python_file", lambda path: [str(broken), str(valid)])
+    monkeypatch.setattr(indexer, "save_repository_path", lambda name, root: None)
+    monkeypatch.setattr(indexer, "load_repository_state", lambda name, root=None: {})
+    monkeypatch.setattr(
+        indexer,
+        "get_repository_chunks",
+        lambda name: {"documents": [], "metadatas": [], "embeddings": []},
+    )
+    monkeypatch.setattr(
+        indexer,
+        "create_repository_generation",
+        lambda name: ("staging", MagicMock()),
+    )
+    monkeypatch.setattr(indexer, "commit_repository_generation", lambda *args: None)
+    monkeypatch.setattr(indexer, "cleanup_retired_generations", lambda name: None)
+    monkeypatch.setattr(
+        indexer, "save_chunks", lambda chunks, path: saved.setdefault("chunks", chunks)
+    )
+    monkeypatch.setattr(indexer, "save_repository_state", lambda name, state, root=None: None)
+    monkeypatch.setattr(indexer, "save_repository", lambda name: None)
+    monkeypatch.setattr(indexer, "get_embedding", lambda code: [0.1, 0.2])
+
+    with caplog.at_level(logging.WARNING, logger="src.indexing.indexer"):
+        indexer._run_indexing(str(tmp_path), "sample_repo")
+
+    assert [
+        chunk["name"] for chunk in saved["chunks"]
+    ] == ["ok"]
+    assert any(
+        "Skipping file with invalid Python syntax: broken.py" in message
+        for message in caplog.messages
+    )

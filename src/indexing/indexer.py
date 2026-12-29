@@ -100,6 +100,11 @@ def _run_indexing(repo_path, repository_name):
 
         code = read_python_file(file, repository_root)
         tree = parse_code(code)
+        if tree is None:
+            logger.warning(
+                "Skipping file with invalid Python syntax: %s", relative_path
+            )
+            continue
         chunks = extract_chunks(
             tree,
             code,

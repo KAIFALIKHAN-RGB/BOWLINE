@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from src.api import app as app_module
 from src.api import server
-from src.api.rate_limit import SlidingWindowRateLimiter
+from src.api.rate_limit import SlidingWindowRateLimiter, client_address
 
 app = app_module.app
 
@@ -101,3 +101,11 @@ def test_public_server_binds_to_host_interface_and_port(monkeypatch):
     assert captured["host"] == "0.0.0.0"
     assert captured["port"] == 10000
     assert captured["reload"] is False
+
+
+def test_rate_limit_uses_proxy_appended_client_address():
+    class FakeRequest:
+        headers = {"x-forwarded-for": "203.0.113.9, 198.51.100.7"}
+        client = None
+
+    assert client_address(FakeRequest()) == "198.51.100.7"

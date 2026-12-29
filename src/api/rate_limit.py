@@ -43,11 +43,18 @@ class SlidingWindowRateLimiter:
 
 
 def client_address(request):
-    """Identify the visitor behind the hosting proxy when possible."""
+    """Identify the visitor behind the hosting proxy when possible.
+
+    Use the rightmost forwarded address because the trusted proxy adds it.
+    Earlier entries can be supplied by the client and must not set the key.
+    """
     forwarded = request.headers.get("x-forwarded-for", "")
-    first_forwarded = forwarded.split(",")[0].strip()
-    if first_forwarded:
-        return first_forwarded
+    forwarded_entries = [entry.strip() for entry in forwarded.split(",")]
+    trusted_forwarded = next(
+        (entry for entry in reversed(forwarded_entries) if entry), ""
+    )
+    if trusted_forwarded:
+        return trusted_forwarded
     if request.client is not None and request.client.host:
         return request.client.host
     return "unknown"

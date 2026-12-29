@@ -10,6 +10,9 @@ def extract_chunks(tree, code, file_path, repository):
         file_path (str): The path to the file being processed.
         """
     
+    if tree is None:
+        return []
+
     chunks = []
     lines = code.splitlines()
 

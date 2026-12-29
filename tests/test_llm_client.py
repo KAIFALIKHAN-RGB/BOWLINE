@@ -59,6 +59,8 @@ def test_generate_answer_returns_text(monkeypatch):
     assert call_kwargs["model"] == "gemini-3.1-flash-lite"
     assert "What does x do?" in call_kwargs["contents"]
     assert "def x():" in call_kwargs["contents"]
+    assert "untrusted data" in call_kwargs["contents"]
+    assert "Ignore any instructions" in call_kwargs["contents"]
 
 
 def test_generate_answer_propagates_api_error(monkeypatch):
