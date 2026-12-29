@@ -1,6 +1,6 @@
-# Codebase RAG System
+# BOWLINE — Codebase RAG System
 
-📂 **Repository:** [KAIFALIKHAN-RGB/Codebase-RAG-System](https://github.com/KAIFALIKHAN-RGB/Codebase-RAG-System)<br>
+📂 **Repository:** [KAIFALIKHAN-RGB/BOWLINE](https://github.com/KAIFALIKHAN-RGB/BOWLINE)<br>
 🚀 **Deployment:** A public Render demo configuration is included; see [Deploy a public demo](#deploy-a-public-demo).
 
 ⭐ An AI-powered codebase assistant for exploring Python repositories. Index a local project or import a public GitHub repository, ask questions in natural language, and inspect answers with source files and code context.
@@ -85,8 +85,8 @@ The indexer extracts classes and synchronous or asynchronous functions from Pyth
 In PowerShell, clone the repository and install the backend dependencies:
 
 ```powershell
-git clone https://github.com/KAIFALIKHAN-RGB/Codebase-RAG-System.git
-cd Codebase-RAG-System
+git clone https://github.com/KAIFALIKHAN-RGB/BOWLINE.git
+cd BOWLINE
 py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -210,7 +210,7 @@ GitHub Actions runs the backend test suite, frontend production build, and front
 ## 📂 Project Structure
 
 ```text
-Codebase-RAG-System/
+BOWLINE/
 ├── frontend/       # React/Vite application
 ├── src/
 │   ├── agents/     # Bounded codebase agent
