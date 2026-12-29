@@ -516,7 +516,7 @@ function HeroHome({
       <div className="hero-art" aria-label="Abstract interlocking coral and lavender 3D sculpture">
         <div className="art-halo art-halo-outer" aria-hidden="true" />
         <div className="art-halo art-halo-inner" aria-hidden="true" />
-        <KnotSculpture />
+        <KnotSculpture hero />
       </div>
 
       <aside className="hero-metrics" id="capabilities" aria-label="Bowline capabilities">
