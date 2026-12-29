@@ -1,7 +1,7 @@
 # BOWLINE — Codebase RAG System
 
 📂 **Repository:** [KAIFALIKHAN-RGB/BOWLINE](https://github.com/KAIFALIKHAN-RGB/BOWLINE)<br>
-🚀 **Deployment:** A public Render demo configuration is included; see [Deploy a public demo](#deploy-a-public-demo).
+🚀 **Deployment:** A public Render demo configuration is included; see [Live demo](https://codebase-rag-system.onrender.com/).
 
 ⭐ An AI-powered codebase assistant for exploring Python repositories. Index a local project or import a public GitHub repository, ask questions in natural language, and inspect answers with source files and code context.
 
