@@ -175,13 +175,13 @@ The repository includes a Docker image and a Render Blueprint in `render.yaml`.
 3. Set `GEMINI_API_KEY` as a secret environment variable for the service.
 4. Deploy and open the HTTPS URL assigned by Render.
 
-The image builds the frontend and API together and pre-indexes this project as the demo repository. Deployment uses ChromaDB's ONNX embedding backend to reduce runtime dependencies.
+The image builds the frontend and API together. It indexes BOWLINE and five pinned public GitHub snapshots listed in `scripts/build_demo_index.py` using ChromaDB's ONNX backend. The build needs access to GitHub. Update the pinned revisions and rebuild to refresh those snapshots. Managed GitHub imports also index Java, HTML, CSS, JavaScript, README.md and Python scripts without functions as line ranges. Symbol suggestions and the import graph remain Python-specific.
 
 **Public demo limitations:**
 
 - There is no login or authorization. Rate limits help reduce Gemini API abuse but are not a replacement for authentication.
 - Public imports are limited to one at a time and use temporary container storage; imported repositories may be lost when the service restarts or sleeps.
-- The preloaded demo repository is part of the image and returns after a restart.
+- The six preloaded indexes are part of the image and return after a restart. The carousel lists only usable indexes. Scroll to browse and click a card to select it for Ask.
 - Render Free may sleep when idle, so the first request can take longer.
 - The public demo disables local-folder indexing, repository deletion, and agent mode. Run one API worker.
 

@@ -115,6 +115,23 @@ def isolated_indexing(monkeypatch, tmp_path):
     return client
 
 
+def test_managed_sources_keep_real_lines_without_inventing_symbols(isolated_indexing, tmp_path, monkeypatch):
+    from src.ingestion import github_import
+    monkeypatch.setattr(github_import, "MANAGED_DIR", tmp_path)
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[1.0, 2.0] for _ in texts])
+    root = tmp_path / "repo"
+    root.mkdir()
+    for name in ["README.md", "demo.js", "demo.java", "demo.css", "index.html", "app.py"]:
+        (root / name).write_text("x = 1\n" * 33, encoding="utf-8")
+    (root / ".env").write_text("ignored", encoding="utf-8")
+    indexer._run_indexing(str(root), "repo")
+    rows = isolated_indexing.get_collection(repository_indexes.get_active_collection_name("repo")).get()
+    assert len(rows["documents"]) == 12
+    for meta in rows["metadatas"]:
+        assert meta["name"] == "<module>" and meta["file_path"] != ".env"
+        assert (meta["start_line"], meta["end_line"]) in {(1, 32), (33, 33)}
+
+
 def test_failed_reindex_preserves_active_generation_then_retry_switches(
     isolated_indexing,
     monkeypatch,
@@ -128,7 +145,7 @@ def test_failed_reindex_preserves_active_generation_then_retry_switches(
         "def beta():\n    return 'old-b'\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [float(len(code)), 1.0])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[float(len(code)), 1.0] for code in texts])
     indexer._run_indexing(str(repository), "repo")
 
     first_generation = repository_indexes.get_active_collection_name("repo")
@@ -152,7 +169,7 @@ def test_failed_reindex_preserves_active_generation_then_retry_switches(
             raise RuntimeError("injected embedding failure")
         return [float(len(code)), 2.0]
 
-    monkeypatch.setattr(indexer, "get_embedding", fail_halfway)
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [fail_halfway(code) for code in texts])
     with pytest.raises(RuntimeError, match="injected embedding failure"):
         indexer._run_indexing(str(repository), "repo")
 
@@ -163,7 +180,7 @@ def test_failed_reindex_preserves_active_generation_then_retry_switches(
     prior_query = retriever.search("alpha", repository="repo", threshold=0)
     assert "old-a" in " ".join(item["code"] for item in prior_query["results"])
 
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [float(len(code)), 2.0])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[float(len(code)), 2.0] for code in texts])
     indexer._run_indexing(str(repository), "repo")
     second_generation = repository_indexes.get_active_collection_name("repo")
     assert second_generation != first_generation
@@ -178,13 +195,13 @@ def test_unchanged_files_reuse_vectors_without_embedding(isolated_indexing, monk
     repository = tmp_path / "repo"
     repository.mkdir()
     (repository / "module.py").write_text("def keep():\n    return 1\n", encoding="utf-8")
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [1.0, 2.0])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[1.0, 2.0] for code in texts])
     indexer._run_indexing(str(repository), "repo")
     before = repository_indexes.get_active_collection_name("repo")
 
     monkeypatch.setattr(
         indexer,
-        "get_embedding",
+        "get_embeddings",
         lambda code: pytest.fail("unchanged file must not be embedded"),
     )
     indexer._run_indexing(str(repository), "repo")
@@ -223,7 +240,7 @@ def test_legacy_shared_index_and_absolute_hash_migrate_without_reembedding(
     index_state.save_index_state({str(source): file_hash.get_hash_file(source)})
     monkeypatch.setattr(
         indexer,
-        "get_embedding",
+        "get_embeddings",
         lambda code: pytest.fail("legacy unchanged file should reuse its vector"),
     )
 
@@ -267,7 +284,7 @@ def test_relative_legacy_paths_copy_unchanged_chunks_into_generation(
     index_state.save_index_state({"repo\\module.py": file_hash.get_hash_file(source)})
     monkeypatch.setattr(
         indexer,
-        "get_embedding",
+        "get_embeddings",
         lambda code: pytest.fail("unchanged legacy chunk should reuse its vector"),
     )
 
@@ -285,7 +302,7 @@ def test_chroma_failure_during_staging_keeps_old_generation(isolated_indexing, m
     repository.mkdir()
     source = repository / "module.py"
     source.write_text("def keep():\n    return 1\n", encoding="utf-8")
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [1.0, 2.0])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[1.0, 2.0] for code in texts])
     indexer._run_indexing(str(repository), "repo")
     active = repository_indexes.get_active_collection_name("repo")
     old_hash = index_state.load_repository_state("repo", repository)
@@ -315,7 +332,7 @@ def test_queries_use_active_generation_and_never_staging(isolated_indexing, monk
     repository = tmp_path / "repo"
     repository.mkdir()
     (repository / "module.py").write_text("def live():\n    return 1\n", encoding="utf-8")
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [1.0, 2.0])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[1.0, 2.0] for code in texts])
     indexer._run_indexing(str(repository), "repo")
     active_name = repository_indexes.get_active_collection_name("repo")
     active = isolated_indexing.get_collection(active_name)
@@ -466,7 +483,7 @@ def test_reindex_removes_chunks_for_deleted_function_and_file(
         "save_chunks",
         lambda chunks, path: exports.append(chunks),
     )
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [1.0, 2.0])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[1.0, 2.0] for code in texts])
     indexer._run_indexing(str(repository), "repo")
 
     first_generation = repository_indexes.get_active_collection_name("repo")

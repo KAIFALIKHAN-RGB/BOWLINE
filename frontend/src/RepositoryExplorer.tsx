@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
+import { progressLabel, type RepositoryIndexStatus } from './codeIntelligenceApi';
 import {
   ArrowLeft,
   ArrowRight,
@@ -31,7 +32,7 @@ type RepositoryDetail = {
 type RepositoryDetailsResponse = { repositories: RepositoryDetail[] };
 type RepositoryAvailability = { repository: string; registered: boolean; index_usable: boolean };
 type RepositoryAvailabilityResponse = { repositories: RepositoryAvailability[] };
-type PendingIndex = { repository: string; status: string; startedAt: number };
+type PendingIndex = RepositoryIndexStatus & { startedAt: number };
 type PublicRepository = {
   name: string;
   full_name: string;
@@ -80,17 +81,16 @@ async function fetchRepositoryAvailability(): Promise<RepositoryAvailability[]> 
   return Array.isArray(body.repositories) ? body.repositories : [];
 }
 
-async function fetchIndexStatus(repository: string, timeoutMs = INDEX_STATUS_REQUEST_TIMEOUT_MS): Promise<string> {
+async function fetchIndexStatus(repository: string, timeoutMs = INDEX_STATUS_REQUEST_TIMEOUT_MS): Promise<RepositoryIndexStatus> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${API_BASE_URL}/index/status/${encodeURIComponent(repository)}`, {
       signal: controller.signal,
     });
-    if (response.status === 404) return 'not_found';
+    if (response.status === 404) return { repository, status: 'not_found' };
     if (!response.ok) throw new Error(await readError(response));
-    const body = (await response.json()) as { status?: string };
-    return body.status ?? 'not_found';
+    return response.json();
   } catch (requestError) {
     if (controller.signal.aborted) throw new Error('Timed out while checking indexing status.');
     throw requestError;
@@ -418,9 +418,12 @@ function useIntersectionObserver(options: IntersectionObserverInit = {}) {
 }
 
 export default function RepositoryExplorer({
+  libraryRevision, refreshLibrary,
   selectedRepository: selectedRepositoryName,
   onRepositoryChange,
 }: {
+  libraryRevision: number;
+  refreshLibrary: () => void;
   selectedRepository: string | null;
   onRepositoryChange: (repository: string | null) => void;
 }) {
@@ -428,9 +431,12 @@ export default function RepositoryExplorer({
   const [repositories, setRepositories] = useState<RepositoryDetail[]>([]);
   const [publicRepositories, setPublicRepositories] = useState<PublicRepository[]>([]);
   const [localDataAvailable, setLocalDataAvailable] = useState(false);
+  const [localEnabled, setLocalEnabled] = useState(false);
   const [githubLoading, setGithubLoading] = useState(true);
   const [githubError, setGithubError] = useState<string | null>(null);
-  const [carouselPosition, setCarouselPosition] = useState(0);
+  const [previewName, setPreviewName] = useState<string | null>(null);
+  const swipeStart = useRef<number | null>(null);
+  const wheel = useRef({ distance: 0, last: 0, moved: 0 });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -441,6 +447,15 @@ export default function RepositoryExplorer({
   const [deletingRepository, setDeletingRepository] = useState<string | null>(null);
   const deleteInProgress = useRef(false);
   const selectedRepositoryRef = useRef(selectedRepositoryName);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch(`${API_BASE_URL}/capabilities`, { signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(body => setLocalEnabled(body?.local_indexing === true))
+      .catch(() => { /* Keep folder actions hidden unless supported. */ });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     selectedRepositoryRef.current = selectedRepositoryName;
@@ -484,6 +499,7 @@ export default function RepositoryExplorer({
   }, []);
 
   const handleRepositoryRefresh = async () => {
+    refreshLibrary();
     const next = await refreshRepositories();
     if (!next || pendingIndex?.status !== 'timed_out') return;
 
@@ -527,7 +543,7 @@ export default function RepositoryExplorer({
       }
     })();
     return () => { current = false; };
-  }, []);
+  }, [libraryRevision]);
 
   useEffect(() => {
     let current = true;
@@ -594,7 +610,7 @@ export default function RepositoryExplorer({
         return;
       }
       try {
-        const status = await fetchIndexStatus(
+        const { status, progress } = await fetchIndexStatus(
           pendingIndex.repository,
           Math.min(INDEX_STATUS_REQUEST_TIMEOUT_MS, remaining),
         );
@@ -602,11 +618,11 @@ export default function RepositoryExplorer({
         setError(null);
         if (status === 'completed') {
           setPendingIndex(null);
-          await refreshRepositories();
+          refreshLibrary();
           return;
         }
         setPendingIndex((current) => current?.repository === pendingIndex.repository
-          ? { ...current, status }
+          ? { ...current, status, progress }
           : current);
         if (status !== 'queued' && status !== 'indexing') return;
         schedule(3000);
@@ -625,61 +641,49 @@ export default function RepositoryExplorer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [pendingIndex, refreshRepositories]);
+  }, [pendingIndex, refreshLibrary]);
 
-  const carouselRepositories: CarouselRepository[] = useMemo(() => [
-    ...publicRepositories.map((publicRepository) => ({
-      repository: publicRepository.name,
-      publicRepository,
-      local: repositories.find((localRepository) => localRepository.repository.toLowerCase() === publicRepository.name.toLowerCase()),
-    })),
-    ...repositories
-      .filter((localRepository) => !publicRepositories.some((publicRepository) => publicRepository.name.toLowerCase() === localRepository.repository.toLowerCase()))
-      .map((local) => ({ repository: local.repository, local })),
-  ], [publicRepositories, repositories]);
+  const carouselRepositories: CarouselRepository[] = useMemo(() => repositories
+    .filter(local => local.registered && local.index_usable)
+    .map(local => ({
+      repository: local.repository, local,
+      publicRepository: publicRepositories.find(repo => repo.name === local.repository),
+    })), [publicRepositories, repositories]);
   const selectedRepositoryIndex = selectedRepositoryName
     ? carouselRepositories.findIndex(
         (repository) => repository.repository.toLowerCase() === selectedRepositoryName.toLowerCase(),
       )
     : -1;
-  const activeCarouselPosition = selectedRepositoryIndex >= 0 ? selectedRepositoryIndex : carouselPosition;
-  const centerIndex = Math.min(Math.round(activeCarouselPosition), Math.max(0, carouselRepositories.length - 1));
-  const activeIndex = selectedRepositoryIndex >= 0
-    ? selectedRepositoryIndex
-    : selectedRepositoryName
-      ? -1
-      : centerIndex;
+  const previewIndex = carouselRepositories.findIndex(repo => repo.repository === previewName);
+  const centerIndex = previewIndex >= 0 ? previewIndex : Math.max(0, selectedRepositoryIndex);
+  const activeIndex = selectedRepositoryIndex;
   const selectedRepository = activeIndex >= 0 ? carouselRepositories[activeIndex] : null;
   const combinedLoading = loading;
 
-  useEffect(() => {
-    if (selectedRepositoryName || !localDataAvailable) return;
-    const firstQueryableIndex = carouselRepositories.findIndex((repository) => repository.local?.index_usable);
-    if (firstQueryableIndex >= 0) {
-      onRepositoryChange(carouselRepositories[firstQueryableIndex].repository);
-    }
-  }, [carouselRepositories, localDataAvailable, onRepositoryChange, selectedRepositoryName]);
-
   const selectCarouselPosition = (position: number) => {
-    setCarouselPosition(position);
-    const repository = carouselRepositories[Math.round(position)];
-    onRepositoryChange(repository?.repository ?? null);
+    const repository = carouselRepositories[position];
+    if (!repository) return;
+    setPreviewName(repository.repository);
+    onRepositoryChange(repository.repository);
   };
 
-  const moveSelection = (direction: -1 | 1) => {
+  const rotate = (direction: -1 | 1) => {
     if (!carouselRepositories.length) return;
-    const nextPosition = (Math.round(activeCarouselPosition) + direction + carouselRepositories.length) % carouselRepositories.length;
-    selectCarouselPosition(nextPosition);
+    const next = (centerIndex + direction + carouselRepositories.length) % carouselRepositories.length;
+    setPreviewName(carouselRepositories[next].repository);
   };
 
   const handleCarouselKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'ArrowLeft') {
       event.preventDefault();
-      moveSelection(-1);
+      rotate(-1);
     }
     if (event.key === 'ArrowRight') {
       event.preventDefault();
-      moveSelection(1);
+      rotate(1);
+    }
+    if (event.key === 'Enter' && event.currentTarget === event.target) {
+      selectCarouselPosition(centerIndex);
     }
   };
 
@@ -730,6 +734,7 @@ export default function RepositoryExplorer({
       if (!response.ok) throw new Error(await readError(response));
 
       deletionCompleted = true;
+      refreshLibrary();
       setNotice(`Repository "${repository.repository}" was unregistered. Its source directory was left untouched.`);
       const shouldReplaceSelection = selectedRepositoryRef.current?.toLowerCase() === repository.repository.toLowerCase();
       setRepositories((current) => current.filter(
@@ -773,7 +778,7 @@ export default function RepositoryExplorer({
             <h1 id="repo-title">Your<br />Repositories.</h1>
           </div>
           <p className="repo-intro-copy">
-            Index your local repositories and start exploring their code with AI. Select a repository to ask questions grounded in its indexed source.
+            Browse indexed repositories and select a card to ask questions grounded in its source. Add a public GitHub project in Ask.
           </p>
           <p className="repo-editorial-note">
             Different codebases.<br />One intelligent interface.<br />Explore, ask, understand.
@@ -787,9 +792,7 @@ export default function RepositoryExplorer({
               <p>
                 {combinedLoading
                   ? 'Loading indexed repositories…'
-                  : publicRepositories.length
-                    ? `${publicRepositories.length} public GitHub repositories · ${repositories.filter((repository) => repository.index_usable).length} indexed locally`
-                    : `${repositories.length} ${repositories.length === 1 ? 'local repository' : 'local repositories'}`}
+                  : `${carouselRepositories.length} indexed · Ready to ask`}
               </p>
             </div>
             <button className="repo-refresh" type="button" onClick={() => void handleRepositoryRefresh()} disabled={refreshing}>
@@ -817,12 +820,10 @@ export default function RepositoryExplorer({
           {notice && <div className="repo-notice" role="status"><Check size={16} aria-hidden="true" />{notice}</div>}
 
           {pendingIndex && (
-            (!repositories.some((repository) => repository.repository === pendingIndex.repository)
-              || ['failed', 'not_found', 'timed_out'].includes(pendingIndex.status))
-          ) && (
             <div className={`repo-pending-index${pendingIndex.status === 'failed' ? ' is-failed' : ''}`} role="status">
               <span className={`repo-status ${pendingIndex.status === 'failed' ? 'tone-failed' : pendingIndex.status === 'timed_out' ? 'tone-idle' : 'tone-working'}`}><i />{pendingIndex.status === 'failed' ? 'Index failed' : pendingIndex.status === 'not_found' ? 'Status unavailable' : pendingIndex.status === 'timed_out' ? 'Still running' : 'Indexing'}</span>
               <strong>{pendingIndex.repository}</strong>
+              {pendingIndex.status === 'indexing' && progressLabel(pendingIndex.progress)}
               <span>{pendingIndex.status === 'failed' ? 'The API reported an indexing failure. Retry from the folder form below.' : pendingIndex.status === 'not_found' ? 'The API no longer has a status record for this indexing request.' : pendingIndex.status === 'timed_out' ? 'Status checks stopped after 10 minutes. The indexing job may still be running; it was not cancelled. Use Refresh above to check again.' : 'Files and chunks will appear here when indexing finishes.'}</span>
             </div>
           )}
@@ -835,7 +836,7 @@ export default function RepositoryExplorer({
                 <button
                   className="repo-carousel-arrow"
                   type="button"
-                  onClick={() => moveSelection(-1)}
+                  onClick={() => rotate(-1)}
                   disabled={carouselRepositories.length < 2}
                   aria-label="Previous repository"
                 >
@@ -845,13 +846,37 @@ export default function RepositoryExplorer({
                   className="repo-carousel-container"
                   role="region"
                   aria-roledescription="carousel"
-                  aria-label="Repository carousel. Activate a card or use the arrow keys to select a repository."
+                  aria-label="Browse with arrow keys. Press Enter or click a card to select."
                   tabIndex={0}
                   onKeyDown={handleCarouselKeyDown}
+                  style={{ touchAction: 'pan-y pinch-zoom' }}
+                  onWheel={event => {
+                    if (event.ctrlKey || carouselRepositories.length < 2) return;
+                    const delta = event.deltaX || (event.shiftKey ? event.deltaY : 0);
+                    if (!delta || (!event.shiftKey && Math.abs(delta) <= Math.abs(event.deltaY))) return;
+                    const now = performance.now();
+                    const motion = wheel.current;
+                    if (now - motion.last > 150 || motion.distance * delta < 0) motion.distance = 0;
+                    motion.last = now;
+                    motion.distance += delta * (event.deltaMode ? 40 : 1);
+                    if (Math.abs(motion.distance) >= 45 && now - motion.moved > 240) {
+                      rotate(delta > 0 ? 1 : -1);
+                      motion.moved = now;
+                      motion.distance = 0;
+                    }
+                  }}
+                  onTouchStart={event => { swipeStart.current = event.touches.length === 1 ? event.touches[0].clientX : null; }}
+                  onTouchEnd={event => {
+                    if (swipeStart.current === null) return;
+                    const delta = swipeStart.current - event.changedTouches[0].clientX;
+                    swipeStart.current = null;
+                    if (Math.abs(delta) > 40) rotate(delta > 0 ? 1 : -1);
+                  }}
+                  onTouchCancel={() => { swipeStart.current = null; }}
                 >
                   <div className="repo-carousel">
                     {carouselRepositories.map((repository, index) => {
-                      const rawOffset = index - activeCarouselPosition;
+                      const rawOffset = index - centerIndex;
                       const offset = carouselRepositories.length > 1
                         ? ((rawOffset + carouselRepositories.length / 2) % carouselRepositories.length + carouselRepositories.length) % carouselRepositories.length - carouselRepositories.length / 2
                         : rawOffset;
@@ -881,9 +906,9 @@ export default function RepositoryExplorer({
                                 <path fillRule="evenodd" clipRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
                               </svg>
                             </span>
-                            {(publicRepository?.language || localRepository) && (
+                            {publicRepository?.language && (
                               <span className="card-lang-badge">
-                                {publicRepository?.language || 'Python'}
+                                {publicRepository.language}
                               </span>
                             )}
                           </div>
@@ -915,7 +940,7 @@ export default function RepositoryExplorer({
                 <button
                   className="repo-carousel-arrow"
                   type="button"
-                  onClick={() => moveSelection(1)}
+                  onClick={() => rotate(1)}
                   disabled={carouselRepositories.length < 2}
                   aria-label="Next repository"
                 >
@@ -929,14 +954,14 @@ export default function RepositoryExplorer({
                     <button
                       key={repository.repository}
                       type="button"
-                      className={index === activeIndex ? 'is-active' : ''}
+                      className={index === centerIndex ? 'is-active' : ''}
                       aria-label={`Show ${repository.repository}`}
-                      aria-current={index === activeIndex ? 'true' : undefined}
-                      onClick={() => selectCarouselPosition(index)}
+                      aria-current={index === centerIndex ? 'true' : undefined}
+                      onClick={() => setPreviewName(repository.repository)}
                     />
                   ))}
                 </div>
-                <span className="repo-pointer-guide">Select a card or use the arrows</span>
+                <span className="repo-pointer-guide">Scroll to browse · Click to select</span>
                 <span className="repo-touch-guide">Tap a card or use arrows to explore</span>
               </div>
 
@@ -944,7 +969,7 @@ export default function RepositoryExplorer({
                 <div className="repo-selected-summary">
                   <div className="repo-summary-icon"><FolderGit2 size={21} aria-hidden="true" /></div>
                   <div className="repo-summary-copy">
-                    <span className="repo-eyebrow">{selectedRepository.local ? 'LOCAL INDEXED REPOSITORY' : 'PUBLIC GITHUB REPOSITORY'}</span>
+                    <span className="repo-eyebrow">INDEXED REPOSITORY</span>
                     <strong>{selectedRepository.repository}</strong>
                     <span>
                       {selectedRepository.local
@@ -964,7 +989,7 @@ export default function RepositoryExplorer({
                       View on GitHub <ArrowRight size={16} aria-hidden="true" />
                     </a>
                   ) : <a className="repo-ask-link" href="#add-repository">Index a local copy <ArrowRight size={16} aria-hidden="true" /></a>}
-                  {selectedRepository.local?.registered && (
+                  {localEnabled && selectedRepository.local?.registered && (
                     <button
                       className="repo-ask-link"
                       type="button"
@@ -988,13 +1013,13 @@ export default function RepositoryExplorer({
             <div className="repo-empty-state">
               <div className="repo-empty-icon"><FolderGit2 size={26} aria-hidden="true" /></div>
               <h2>No repositories yet</h2>
-              <p>Add a local project folder below. The API will index it and report its status here.</p>
-              <a href="#add-repository">Add a repository <ArrowRight size={16} aria-hidden="true" /></a>
+              <p>Import a public GitHub repository to start asking questions.</p>
+              <a href="#ask-section">Add a repository <ArrowRight size={16} aria-hidden="true" /></a>
             </div>
           ) : null}
         </section>
 
-        <details className="repo-add" id="add-repository">
+        {localEnabled && <details className="repo-add" id="add-repository">
           <summary><span><FolderGit2 size={17} aria-hidden="true" /> Add a local repository</span><ChevronRight size={17} aria-hidden="true" /></summary>
           <form onSubmit={handleIndexRepository}>
             <label htmlFor="repository-path">Folder path visible to the API server</label>
@@ -1015,10 +1040,10 @@ export default function RepositoryExplorer({
             </div>
             <p>The path is sent only to your configured Bowline API. Indexing runs in the background; this page refreshes its status automatically.</p>
           </form>
-        </details>
+        </details>}
 
         <section className="repo-feature-strip" id="repository-capabilities" aria-label="Repository capabilities">
-          <div className="repo-feature-item"><span><FolderGit2 size={18} /></span><h2>Local repositories</h2><p>Use folders available to your API process.</p></div>
+          <div className="repo-feature-item"><span><FolderGit2 size={18} /></span><h2>Indexed repositories</h2><p>Choose a project and ask directly.</p></div>
           <div className="repo-feature-item"><span><Database size={18} /></span><h2>Automatic indexing</h2><p>AST-aware chunks with tracked progress.</p></div>
           <div className="repo-feature-item"><span><Search size={18} /></span><h2>Grounded answers</h2><p>Search code and inspect returned evidence.</p></div>
           <div className="repo-feature-item"><span><Waypoints size={18} /></span><h2>Graph-aware retrieval</h2><p>Related code can inform relevant searches.</p></div>

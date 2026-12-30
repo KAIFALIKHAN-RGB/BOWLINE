@@ -1,5 +1,17 @@
 import ast
 
+
+def passage_chunks(code, path):
+    """Keep exact line ranges without inventing language-specific symbols."""
+    lines = code.splitlines()
+    for start in range(0, len(lines), 32):
+        block = lines[start:start + 32]
+        text = "\n".join(block)
+        if text.strip():
+            yield dict(code=text, file_path=path, type="Passage", name="<module>",
+                       start_line=start + 1, end_line=start + len(block),
+                       parameters=[], parent_class=None, return_type=None)
+
 def extract_chunks(tree, code, file_path, repository):
     """
     Extracts chunks of code from the AST tree and returns them as a list of dictionaries.

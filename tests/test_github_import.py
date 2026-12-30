@@ -103,7 +103,7 @@ def test_stop_import_and_retry(stage, tmp_path, monkeypatch):
 
     if stage == "queued":
         stop()
-    monkeypatch.setattr(indexer, "get_embedding", stop if stage == "embedding" else lambda code: [0.1])
+    monkeypatch.setattr(indexer, "get_embeddings", stop if stage == "embedding" else lambda texts: [[0.1] for _ in texts])
     collection.upsert.side_effect = stop if stage == "staging" else None
     asyncio.run(tasks())
     assert app_module.get_index_status("demo") == "cancelled"

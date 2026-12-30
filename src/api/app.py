@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+from time import perf_counter
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from src.rag.universal_pipeline import (
 )
 from pydantic import BaseModel, Field, field_validator
 from src.indexing.indexer import index_codebase
+from src.utils.index_status import get_progress
 from src.ingestion import import_control
 from src.utils.repositories import load_repositories, delete_repository
 from src.storage.chroma_store import (
@@ -448,7 +450,11 @@ def run_github_import_task(url, repository_name, target):
                 return
             import_control.check_import_cancelled()
             set_index_status(repository_name, "cloning")
+            started = perf_counter()
             clone_github_repository(repository, target)
+            logging.getLogger("uvicorn.error").info(
+                "Cloned %s in %.2fs", repository_name, perf_counter() - started
+            )
             cloned = True
             import_control.check_import_cancelled()
             canonical_repo_path = resolve_index_repository_path(target)
@@ -498,7 +504,14 @@ class IndexResponse(BaseModel):
   repositories : str
   message : str
 
+class IndexProgress(BaseModel):
+    stage: str
+    processed: int
+    total: int
+
+
 class IndexStatusResponse(BaseModel):
+  progress: IndexProgress | None = None
   repository : str
   status : str
   detail : str | None = None
@@ -559,6 +572,12 @@ async def import_github_repository(request: GitHubImportRequest, background_task
     repository = parse_github_repository_url(request.url)
   except InvalidGitHubUrl as error:
     raise HTTPException(status_code=400, detail=str(error))
+
+  if (is_public_mode() and repository.url.casefold() == "https://github.com/kaifalikhan-rgb/bowline"
+          and PROJECT_ROOT.name == "BOWLINE" and get_repository_path("BOWLINE") == str(PROJECT_ROOT)
+          and repository_has_chunks("BOWLINE")):
+      return {"success": True, "repository": "BOWLINE", "status": "completed",
+              "already_imported": True, "message": "BOWLINE is already indexed."}
 
   target = managed_clone_path(repository)
   repository_name = repository.name
@@ -709,10 +728,17 @@ async def indexing_status(repo_name: str):
         "repository": repo_name,
         "status": status
     }
+    if status == "indexing":
+        payload["progress"] = get_progress(repo_name)
     record = get_index_status_record(repo_name)
     if isinstance(record, dict) and record.get("detail"):
         payload["detail"] = record["detail"]
     return payload
+
+@app.get("/capabilities")
+async def capabilities():
+    return {"local_indexing": not is_public_mode()}
+
 
 @app.get("/repositories", response_model=RepositoryListResponse)
 async def get_repositories():

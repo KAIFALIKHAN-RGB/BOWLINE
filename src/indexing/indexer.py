@@ -1,9 +1,10 @@
-from src.ingestion.loader import load_python_file
+from src.ingestion.loader import load_python_file, passage_files
+from src.ingestion import github_import
 from src.ingestion.import_control import ImportCancelled, begin_import_commit, check_import_cancelled
 from src.ingestion.reader import read_python_file
 from src.ingestion.paths import resolve_repository_root
 from src.parser.ast_parser import parse_code
-from src.chunking.chunker import extract_chunks
+from src.chunking.chunker import extract_chunks, passage_chunks
 from src.utils.storage import repository_chunks_path, save_chunks
 from src.storage.chroma_store import (
     create_repository_generation,
@@ -13,20 +14,34 @@ from src.storage.chroma_store import (
     cleanup_repository_generation,
     generation_chunk_id,
 )
-from src.embeddings.embedder import get_embedding
+from src.embeddings.embedder import get_embeddings
 from src.utils.file_hash import get_hash_file
 from src.utils.index_state import (load_repository_state, save_repository_state)
-from src.utils.index_status import set_index_status
+from src.utils.index_status import report_progress, set_index_status
 from src.utils.repositories import save_repository
 from src.utils.repository_paths import save_repository_path
 from src.utils.repository_lock import get_repository_lock
 from src.storage.storage_lock import storage_access
 import logging
+from time import perf_counter
 import os
 from pathlib import Path
 
 
 logger = logging.getLogger(__name__)
+EMBEDDING_BATCH_SIZE = 8
+
+
+def _embedded_chunks(name, chunks):
+    total = len(chunks)
+    report_progress(name, "embedding", 0, total)
+    for start in range(0, total, EMBEDDING_BATCH_SIZE):
+        check_import_cancelled()
+        batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
+        vectors = get_embeddings([chunk["code"] for chunk in batch])
+        check_import_cancelled()
+        yield from zip(batch, vectors, strict=True)
+        report_progress(name, "embedding", start + len(batch), total)
 
 
 def _index_codebase(repo_path):
@@ -35,9 +50,14 @@ def _index_codebase(repo_path):
         return _run_indexing(repo_path, repository_name)
 
 def _run_indexing(repo_path, repository_name):
+    started = perf_counter()
+    report_progress(repository_name, "scanning")
     repository_root = resolve_repository_root(repo_path)
     save_repository_path(repository_name, str(repository_root))
     files = load_python_file(repo_path)
+    managed = repository_root.parent == github_import.MANAGED_DIR.resolve()
+    if managed:
+        files.extend(passage_files(repository_root))
     check_import_cancelled()
     old_state = load_repository_state(repository_name, repository_root)
     new_state = {}
@@ -78,7 +98,8 @@ def _run_indexing(repo_path, repository_name):
             (previous_documents[index], metadata, embedding)
         )
 
-    for file in files:
+    for i, file in enumerate(files):
+        report_progress(repository_name, "parsing", i, len(files))
         check_import_cancelled()
         file = Path(file).resolve(strict=True)
         relative_path = file.relative_to(repository_root).as_posix()
@@ -101,6 +122,13 @@ def _run_indexing(repo_path, repository_name):
 
         logger.debug("Reading: %s", file)
 
+        if managed and file.suffix.lower() != ".py":
+            try:
+                text = read_python_file(file, repository_root)
+            except UnicodeDecodeError:
+                continue
+            changed_chunks.extend(passage_chunks(text, relative_path))
+            continue
         code = read_python_file(file, repository_root)
         tree = parse_code(code)
         if tree is None:
@@ -114,6 +142,8 @@ def _run_indexing(repo_path, repository_name):
             relative_path,
             repository_name
             )
+        if managed and not chunks:
+            chunks = passage_chunks(code, relative_path)
         changed_chunks.extend(chunks)
 
     deleted_files = set(old_state.keys()) - set(new_state.keys())
@@ -150,9 +180,8 @@ def _run_indexing(repo_path, repository_name):
                     "embedding": embedding,
                 })
 
-    for chunk in changed_chunks:
-        check_import_cancelled()
-        embedding = get_embedding(chunk["code"])
+    parsed = perf_counter()
+    for chunk, embedding in _embedded_chunks(repository_name, changed_chunks):
         staged_chunks.append({
             "code": chunk["code"],
             "metadata": {
@@ -171,6 +200,8 @@ def _run_indexing(repo_path, repository_name):
         })
 
     check_import_cancelled()
+    embedded = perf_counter()
+    report_progress(repository_name, "storing", 0, len(staged_chunks))
     stage_name = None
     try:
         stage_name, stage_collection = create_repository_generation(repository_name)
@@ -199,6 +230,8 @@ def _run_indexing(repo_path, repository_name):
                     ],
                     metadatas=[item["metadata"] for item in batch],
                 )
+                report_progress(repository_name, "storing", offset + len(batch), len(staged_chunks))
+        report_progress(repository_name, "finalizing")
         begin_import_commit()
         commit_repository_generation(repository_name, stage_name, len(staged_chunks))
         stage_name = None
@@ -223,15 +256,17 @@ def _run_indexing(repo_path, repository_name):
     except Exception:
         logger.exception("Active index committed; old generation cleanup deferred.")
 
-    logger.info(
+    timing_logger = logger if logger.isEnabledFor(logging.INFO) else logging.getLogger("uvicorn.error")
+    timing_logger.info(
         "Indexing summary for %s: new=%s modified=%s unchanged=%s "
-        "deleted=%s chunks=%s",
+        "deleted=%s chunks=%s scan_parse=%.2fs embedding=%.2fs storage=%.2fs",
         repository_name,
         new_files_count,
         modified_files_count,
         unchanged_files_count,
         deleted_files_count,
         len(staged_chunks),
+        parsed - started, embedded - parsed, perf_counter() - embedded,
     )
 
 def index_codebase(repo_path, *, acquire_lock=True):

@@ -122,8 +122,19 @@ export type GitHubImportResponse = {
 export type RepositoryIndexStatus = {
   repository: string;
   status: string;
+  progress?: { stage: string; processed: number; total: number };
   detail?: string | null;
 };
+
+export function progressLabel(progress: RepositoryIndexStatus['progress']) {
+  if (!progress) return '';
+  const { stage, processed, total } = progress;
+  if (stage === 'scanning') return 'Scanning files…';
+  if (stage === 'parsing') return `Reading files · ${processed} / ${total}`;
+  if (stage === 'embedding') return `Embedding chunks · ${processed} / ${total}`;
+  if (stage === 'storing') return `Saving chunks · ${processed} / ${total}`;
+  return 'Finalizing index…';
+}
 
 async function readError(response: Response): Promise<string> {
   try {

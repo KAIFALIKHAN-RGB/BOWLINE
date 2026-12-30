@@ -162,6 +162,22 @@ def test_pipeline_answers_overview_without_vector_search(
     assert result["retrieval_fallback"] is None
 
 
+def test_web_project_overview_uses_indexed_readme_without_python(tmp_path, monkeypatch):
+    intro = "# StayLux\n\nA hotel listing app."
+    (tmp_path / "README.md").write_text(intro + "\n\n---\nMore", encoding="utf-8")
+    monkeypatch.setattr("src.rag.repository_overview.get_repository_path", lambda _: str(tmp_path))
+    monkeypatch.setattr("src.generation.llm_client.api_key", None)
+    hit = {"code": intro + "\n\n---\nMore", "metadata": {
+        "repository": "hotel-project", "file_path": "README.md", "start_line": 1, "end_line": 6,
+    }}
+    with patch("src.rag.pipeline.search", return_value={"results": [hit]}) as lookup:
+        result = run_rag_pipeline("what is this repository about?", "hotel-project")
+    assert lookup.call_args.kwargs["file_paths"] == ["README.md"]
+    assert lookup.call_args.kwargs["start_line"] == 1
+    assert intro in result["answer"]
+    assert result["sources"][0]["metadata"]["end_line"] == 3
+
+
 def test_pipeline_keeps_no_evidence_when_overview_has_no_files(
     tmp_path, monkeypatch
 ):

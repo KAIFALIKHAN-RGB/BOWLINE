@@ -9,6 +9,22 @@ from src.storage.storage_lock import storage_access
 from src.utils.storage import repository_chunks_path, safe_repository_name, save_chunks
 
 
+def test_bounded_batches_report_real_counts_and_preserve_order(monkeypatch):
+    from src.utils.index_status import get_progress
+    batches = []
+
+    def encode(texts):
+        batches.append(len(texts))
+        return [[int(text)] for text in texts]
+
+    monkeypatch.setattr(indexer, "get_embeddings", encode)
+    chunks = [{"code": str(i)} for i in range(19)]
+    pairs = list(indexer._embedded_chunks("batch-demo", chunks))
+    assert batches == [8, 8, 3]
+    assert pairs == [(chunk, [i]) for i, chunk in enumerate(chunks)]
+    assert get_progress("batch-demo") == {"stage": "embedding", "processed": 19, "total": 19}
+
+
 def test_indexing_reports_summary_through_logging_without_stdout(
     monkeypatch,
     caplog,
@@ -159,7 +175,7 @@ def test_indexing_skips_files_with_invalid_python_syntax(
     )
     monkeypatch.setattr(indexer, "save_repository_state", lambda name, state, root=None: None)
     monkeypatch.setattr(indexer, "save_repository", lambda name: None)
-    monkeypatch.setattr(indexer, "get_embedding", lambda code: [0.1, 0.2])
+    monkeypatch.setattr(indexer, "get_embeddings", lambda texts: [[0.1, 0.2] for code in texts])
 
     with caplog.at_level(logging.WARNING, logger="src.indexing.indexer"):
         indexer._run_indexing(str(tmp_path), "sample_repo")

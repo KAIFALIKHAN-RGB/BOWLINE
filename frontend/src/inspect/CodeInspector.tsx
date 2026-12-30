@@ -455,7 +455,7 @@ export default function CodeInspector({
             )}
             {fileState === 'ready' && file && (
               <div className="code-scroll" ref={scrollRef}>
-                <Highlight theme={codeTheme} code={file.content.replace(/\n$/, '')} language={'python' as Language}>
+                <Highlight theme={codeTheme} code={file.content.replace(/\n$/, '')} language={(file.language === 'html' ? 'markup' : file.language) as Language}>
                   {({ tokens, getLineProps, getTokenProps }) => (
                     <pre className="code-pre">
                       {tokens.map((line, index) => {

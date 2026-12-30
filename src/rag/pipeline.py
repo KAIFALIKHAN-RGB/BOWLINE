@@ -1,4 +1,5 @@
 import time
+from src.generation import llm_client
 
 from src.retrieval.retriever import search
 from src.generation.context_builder import build_context
@@ -39,7 +40,34 @@ def run_rag_pipeline(
             overview = build_repository_overview(repository)
         except Exception:
             overview = None
+        if overview and overview.get("readme") and not overview["sources"]:
+            # An overview explicitly asks for the project description. Fetch only
+            # the indexed root README, keeping the real vector scores and lines.
+            readme = overview["readme"]
+            matches = search(query=question, repository=repository, k=1,
+                             file_paths=[readme], start_line=1, threshold=0)["results"]
+            for match in matches:
+                meta = match["metadata"]
+                if (meta.get("repository") != repository or meta.get("file_path") != readme
+                        or meta.get("start_line") != 1):
+                    continue
+                intro = match["code"].split("\n---", 1)[0].split("\n## ", 1)[0].rstrip()
+                if intro.strip():
+                    overview["sources"] = [dict(match, code=intro, metadata={
+                        **meta, "end_line": len(intro.splitlines()),
+                    })]
+                    overview["context"] = f"{readme}:\n{intro}"
+                    overview["excerpt"] = intro
+                break
         if overview and overview["sources"]:
+            if overview.get("excerpt") and not llm_client.api_key:
+                return {
+                    "answer": "From the repository README:\n\n" + overview["excerpt"],
+                    "sources": overview["sources"],
+                    "retrieval_time_ms": round((time.perf_counter() - overview_started_at) * 1000, 2),
+                    "retrieval_mode": "vector",
+                    "retrieval_fallback": None,
+                }
             answer = generate_repository_overview(
                 question,
                 overview["context"],

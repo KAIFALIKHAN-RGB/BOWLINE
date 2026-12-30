@@ -61,3 +61,15 @@ def get_embedding(text: str):
         embeddings = loaded_model(input=[text])
         return [float(value) for value in embeddings[0]]
     return loaded_model.encode(text).tolist()
+
+
+def get_embeddings(texts):
+    """Encode a bounded batch in input order."""
+    if not texts:
+        return []
+    encoder = get_model()
+    vectors = (encoder(input=texts) if _backend() == ONNX_BACKEND
+               else encoder.encode(texts, show_progress_bar=False))
+    if len(vectors) != len(texts):
+        raise ValueError("Embedding count does not match chunk count.")
+    return vectors

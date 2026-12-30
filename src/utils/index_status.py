@@ -16,6 +16,18 @@ LOCK_FILE = Path("data/index_status.lock")
 index_status = {}
 index_status_records = {}
 _PROCESS_LOCK = RLock()
+_progress = {}
+
+
+def report_progress(repo_name, stage, processed=0, total=0):
+    """Transient counters for this single worker. Avoid a disk sync per batch."""
+    with _PROCESS_LOCK:
+        _progress[repo_name] = dict(stage=stage, processed=processed, total=total)
+
+
+def get_progress(repo_name):
+    with _PROCESS_LOCK:
+        return _progress.get(repo_name)
 
 
 def _timestamp():
@@ -97,6 +109,7 @@ def recover_interrupted_indexing():
 
 def set_index_status(repo_name, status, detail=None):
     with _status_lock():
+        _progress.pop(repo_name, None)
         records = _read_records()
         record = {
             "status": status,

@@ -20,7 +20,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The folder name becomes the indexed demo repository name.
-WORKDIR /app/Codebase-RAG-System
+WORKDIR /app/BOWLINE
 
 COPY requirements-deploy.txt ./
 RUN python -m pip install --upgrade pip && python -m pip install -r requirements-deploy.txt
@@ -29,7 +29,11 @@ COPY . .
 COPY --from=frontend-build /app/frontend/dist ./frontend/dist
 
 # Preload this project so visitors can ask about it right away.
-RUN python scripts/build_demo_index.py
+# Keep imported sources and runtime data outside the BOWLINE source tree.
+WORKDIR /app
+ENV PYTHONPATH=/app/BOWLINE \
+    CODEBASE_ALLOWED_REPOSITORY_ROOTS=/app/data/imported_repositories
+RUN python BOWLINE/scripts/build_demo_index.py
 
 EXPOSE 7860
 CMD ["python", "-m", "src.api.server"]

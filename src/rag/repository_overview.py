@@ -171,6 +171,7 @@ def build_repository_overview(repository):
     sections = [f"Repository name: {repository}"]
 
     readme = _find_root_file(root, _README_NAMES)
+    readme_text = None
     if readme is not None:
         readme_text = _read_text_file(readme, MAX_README_CHARS)
         if readme_text:
@@ -236,7 +237,7 @@ def build_repository_overview(repository):
         if source is not None:
             sources.append(source)
 
-    return {
-        "context": "\n\n".join(sections),
-        "sources": sources,
-    }
+    overview = {"context": "\n\n".join(sections), "sources": sources}
+    if not sources and readme is not None and readme_text:
+        overview["readme"] = readme.name
+    return overview

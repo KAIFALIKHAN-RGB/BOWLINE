@@ -9,7 +9,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from fastapi import APIRouter, HTTPException, Query
 
-from src.ingestion.loader import load_python_file
+from src.ingestion.loader import load_python_file, PASSAGE_LANGUAGES
+from src.ingestion import github_import
+from src.utils.index_state import load_repository_state
 from src.relationships.import_graph import build_import_graph
 from src.storage.chroma_store import get_repository_chunk_metadata
 from src.utils.repositories import load_repositories
@@ -46,6 +48,14 @@ def _repository_root(repository: str) -> Path:
             detail=f"Repository '{repository}' source path is unavailable.",
         )
     return root
+
+
+def _indexed_passages(root):
+    if root.parent != github_import.MANAGED_DIR.resolve():
+        return set()
+    prefix = root.name + "/"
+    return {key[len(prefix):] for key in load_repository_state(root.name, root)
+            if key.startswith(prefix) and Path(key).suffix.lower() in PASSAGE_LANGUAGES}
 
 
 def _resolve_relative_file(root: Path, file_path: str) -> Path:
@@ -85,7 +95,7 @@ def _resolve_relative_file(root: Path, file_path: str) -> Path:
 
     if not resolved.is_file():
         raise HTTPException(status_code=400, detail="path must identify a file.")
-    if resolved.suffix.lower() != ".py":
+    if resolved.suffix.lower() != ".py" and resolved.relative_to(root).as_posix() not in _indexed_passages(root):
         raise HTTPException(
             status_code=400,
             detail="Only Python source files can be inspected.",
@@ -98,7 +108,7 @@ def list_repository_files(repository: str):
     """Return the indexed Python files that can appear in a citation."""
 
     root = _repository_root(repository)
-    files = set()
+    files = _indexed_passages(root)
 
     for file_path in load_python_file(root):
         try:
@@ -141,7 +151,7 @@ def read_repository_file(
     return {
         "repository": repository,
         "path": resolved.relative_to(root).as_posix(),
-        "language": "python",
+        "language": PASSAGE_LANGUAGES.get(resolved.suffix.lower(), "python"),
         "line_count": len(content.splitlines()),
         "size_bytes": size_bytes,
         "content": content,

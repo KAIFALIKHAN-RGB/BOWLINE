@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -31,6 +31,7 @@ import {
   fetchRepositorySuggestions,
   fetchRepositoryGraph,
   importGitHubRepository,
+  progressLabel,
   stopGitHubImport,
   type AnswerSource,
   type InspectionTarget,
@@ -74,7 +75,7 @@ const GITHUB_IMPORT_REQUEST_TIMEOUT_MS = 15_000;
 const GITHUB_IMPORT_POLL_INTERVAL_MS = 2_000;
 const GITHUB_IMPORT_MAX_DURATION_MS = 10 * 60_000;
 
-type GitHubImportStatus = 'validating' | 'queued' | 'cloning' | 'indexing' | 'completed' | 'failed' | 'cancelled' | 'paused';
+type GitHubImportStatus = 'validating' | 'queued' | 'cloning' | 'indexing' | 'verifying' | 'completed' | 'failed' | 'cancelled' | 'paused';
 
 type GitHubImportState = {
   url: string;
@@ -89,6 +90,7 @@ type GitHubImportState = {
 
 const githubImportStageLabels: Record<GitHubImportStatus, string> = {
   validating: 'Validating URL',
+  verifying: 'Checking index',
   queued: 'Queued',
   cloning: 'Cloning repository',
   cancelled: 'Import stopped',
@@ -556,6 +558,7 @@ function HeroHome({
 }
 
 function AskUnderstandSection({
+  libraryRevision, refreshLibrary,
   selectedRepository,
   onRepositoryChange,
   session,
@@ -563,6 +566,8 @@ function AskUnderstandSection({
   cancelActiveRequest,
   onClearSession,
 }: {
+  libraryRevision: number;
+  refreshLibrary: () => void;
   selectedRepository: string | null;
   onRepositoryChange: (repository: string | null) => void;
   session: QuerySession | null;
@@ -599,7 +604,7 @@ function AskUnderstandSection({
   const hasEnteredAsk = useRef(false);
   const cancelRequestRef = useRef(cancelActiveRequest);
   const githubImportBusy = githubImport !== null
-    && ['validating', 'queued', 'cloning', 'indexing', 'paused'].includes(githubImport.status);
+    && ['validating', 'queued', 'cloning', 'indexing', 'paused', 'verifying'].includes(githubImport.status);
   const scopedSession = session?.search_origin === 'repository' ? session : null;
   const universalSession = session?.search_origin === 'universal' ? session : null;
   const loading = scopedSession?.status === 'loading';
@@ -637,6 +642,7 @@ function AskUnderstandSection({
     ? availabilityResult.repositories
     : [];
 
+  const verifyingRepository = githubImport?.status === 'verifying' ? githubImport.repository : null;
   useEffect(() => {
     const controller = new AbortController();
     let current = true;
@@ -658,11 +664,22 @@ function AskUnderstandSection({
         }
         const body = (await response.json()) as RepositoryAvailabilityResponse;
         if (!current) return;
-        setAvailabilityResult({
-          revision,
-          state: 'ready',
-          repositories: Array.isArray(body.repositories) ? body.repositories : [],
-        });
+        const repositories = Array.isArray(body.repositories) ? body.repositories : [];
+        setAvailabilityResult({ revision, state: 'ready', repositories });
+        if (verifyingRepository) {
+          const usable = repositories.some(item =>
+            item.repository === verifyingRepository && item.registered && item.index_usable);
+          if (usable) {
+            setQuerySelectionError(null);
+            onRepositoryChangeRef.current(verifyingRepository);
+          }
+          setGithubImport({
+            url: '', repository: verifyingRepository, status: usable ? 'completed' : 'failed',
+            message: usable
+              ? `"${verifyingRepository}" is indexed and ready for questions.`
+              : 'Import finished without a usable index. No searchable chunks are available for this repository.',
+          });
+        }
       } catch (requestError) {
         if (!current) return;
         const message = controller.signal.aborted
@@ -671,6 +688,9 @@ function AskUnderstandSection({
             ? requestError.message
             : 'Could not load repository availability.';
         setAvailabilityResult({ revision, state: 'error', message });
+        if (verifyingRepository) {
+          setGithubImport({ url: '', repository: verifyingRepository, status: 'failed', message });
+        }
       } finally {
         window.clearTimeout(timeoutId);
       }
@@ -680,7 +700,7 @@ function AskUnderstandSection({
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [availabilityRevision]);
+  }, [availabilityRevision, libraryRevision, verifyingRepository]);
 
   const queryableRepositories = availableRepositories.filter(
     (repository) => repository.registered && repository.index_usable,
@@ -689,6 +709,12 @@ function AskUnderstandSection({
     (repository) => repository.repository === selectedRepository,
   );
   const canQuery = availabilityState === 'ready' && Boolean(selectedAvailability);
+
+  const verifyImport = useCallback((repository: string) => {
+    setGithubImport({ url: '', repository, status: 'verifying', message: 'Checking for searchable content…' });
+    setAvailabilityRevision(revision => revision + 1);
+    refreshLibrary();
+  }, [refreshLibrary]);
 
   useEffect(() => {
     if (!selectedRepository) return;
@@ -762,14 +788,7 @@ function AskUnderstandSection({
       const response = await importGitHubRepository(cleanUrl, controller.signal);
       if (githubImportController.current !== controller) return;
       if (response.already_imported || response.status === 'completed') {
-        setGithubImport({
-          url: cleanUrl,
-          repository: response.repository,
-          status: 'completed',
-          message: `Repository "${response.repository}" is already imported and indexed. It is selected for questions.`,
-        });
-        setAvailabilityRevision((revision) => revision + 1);
-        onRepositoryChangeRef.current(response.repository);
+        verifyImport(response.repository);
         setGithubUrl('');
         return;
       }
@@ -863,16 +882,7 @@ function AskUnderstandSection({
           return;
         }
         if (next.status === 'completed') {
-          setGithubImport((current) => current && current.repository === repository
-            ? {
-                ...current,
-                status: 'completed',
-                message: `Import complete. Repository "${repository}" is selected and ready for questions.`,
-                detail: undefined,
-              }
-            : current);
-          setAvailabilityRevision((revision) => revision + 1);
-          onRepositoryChangeRef.current(repository);
+          verifyImport(repository);
           return;
         }
         if (next.status === 'failed') {
@@ -890,7 +900,8 @@ function AskUnderstandSection({
           ? next.status
           : 'queued';
         setGithubImport((current) => current && current.repository === repository
-          ? { ...current, status: mapped, detail: undefined }
+          ? { ...current, status: mapped, detail: progressLabel(next.progress),
+              message: mapped === 'indexing' ? '' : current.message }
           : current);
         schedule(GITHUB_IMPORT_POLL_INTERVAL_MS);
       } catch (requestError) {
@@ -915,7 +926,7 @@ function AskUnderstandSection({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [githubImport?.repository, githubImport?.status, githubImport?.stopping]);
+  }, [githubImport?.repository, githubImport?.status, githubImport?.stopping, verifyImport]);
 
   const handleQuery = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -1013,7 +1024,7 @@ function AskUnderstandSection({
             <div>
               <strong>Import a public GitHub repository</strong>
               <span>
-                Paste an https://github.com/owner/repository URL. Bowline downloads a copy to a managed folder on this machine and indexes it locally. Private repositories are not supported.
+                Choose an indexed repository above to ask immediately, or paste a public GitHub URL to import a new one.
               </span>
             </div>
           </div>
@@ -1185,9 +1196,11 @@ function HomeView({
   onRepositoryChange: (repository: string | null) => void;
 }) {
   const location = useLocation();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const shellRef = useRef<HTMLDivElement>(null);
   const repositoryFromUrl = searchParams.get('repository')?.trim() || null;
+  const [libraryRevision, setLibraryRevision] = useState(0);
+  const refreshLibrary = useCallback(() => setLibraryRevision(value => value + 1), []);
   const { session, submitQuery, cancelActiveRequest, clearSession } = useQueryRequest(selectedRepository);
   const currentSessionRef = useRef<QuerySession | null>(session);
   const pendingUniversalAskNavigation = useRef(false);
@@ -1326,6 +1339,12 @@ function HomeView({
     const current = selectedRepository?.trim().toLowerCase() ?? '';
     const next = repository?.trim().toLowerCase() ?? '';
     if (current === next) return;
+    if (location.pathname === '/query' && repositoryFromUrl) {
+      const params = new URLSearchParams(searchParams);
+      if (repository) params.set('repository', repository);
+      else params.delete('repository');
+      setSearchParams(params, { replace: true, preventScrollReset: true });
+    }
     onRepositoryChange(repository);
   };
 
@@ -1430,8 +1449,10 @@ function HomeView({
       <HeroHome
         onSubmitQuery={handleHeroSubmission}
       />
-      <RepositoryExplorer selectedRepository={selectedRepository} onRepositoryChange={handleRepositoryChange} />
+      <RepositoryExplorer selectedRepository={selectedRepository} onRepositoryChange={handleRepositoryChange}
+        libraryRevision={libraryRevision} refreshLibrary={refreshLibrary} />
       <AskUnderstandSection
+        libraryRevision={libraryRevision} refreshLibrary={refreshLibrary}
         selectedRepository={selectedRepository}
         onRepositoryChange={handleRepositoryChange}
         session={session}

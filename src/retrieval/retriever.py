@@ -146,7 +146,7 @@ def _symbol_match(symbol_name, query_word_list, semantic_similarity):
     return "exact", EXACT_SYMBOL_BONUS
 
 
-def search(query, repository=None, k=3, threshold=35.0, file_paths=None):
+def search(query, repository=None, k=3, threshold=35.0, file_paths=None, *, start_line=None):
     global client, collection, _managed_collection
     global _managed_generation, _managed_query
 
@@ -210,6 +210,11 @@ def search(query, repository=None, k=3, threshold=35.0, file_paths=None):
         where_filter = {
             "file_path": {"$in": list(file_paths)}
         }
+
+    if start_line is not None:
+        if not repository or not file_paths:
+            raise ValueError("A line lookup requires a repository and file.")
+        where_filter["$and"].append({"start_line": start_line})
 
     # Over-fetch candidates so admission and ranking can influence the final
     # top-k results.
