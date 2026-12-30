@@ -1,4 +1,5 @@
 from pathlib import Path
+from src.ingestion.import_control import check_import_cancelled
 
 from src.ingestion.paths import resolve_file_within_repository, resolve_repository_root
 
@@ -11,6 +12,7 @@ def load_python_file(folder_path):
     ignored_dirs = {".venv", "venv", "__pycache__", ".git", "tests"}
 
     for file in root.rglob("*.py"):
+        check_import_cancelled()
         relative_parts = file.relative_to(root).parts
         if any(part in ignored_dirs for part in relative_parts[:-1]):
             continue

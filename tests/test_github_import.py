@@ -1,4 +1,5 @@
 import json
+import asyncio
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -6,9 +7,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi import BackgroundTasks
 
 from src.api import app as app_module
 from src.ingestion import github_import
+from src.ingestion import import_control
+from src.indexing import indexer
 from src.ingestion.github_import import (
     GitHubImportError,
     InvalidGitHubUrl,
@@ -63,6 +67,56 @@ def isolate_import_state(tmp_path, monkeypatch):
     yield
     index_status_module.index_status.clear()
     index_status_module.index_status_records.clear()
+
+
+@pytest.mark.parametrize("stage", ["queued", "embedding", "staging"])
+def test_stop_import_and_retry(stage, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(app_module, "get_allowed_repository_roots", lambda: [tmp_path])
+    monkeypatch.setattr(app_module, "load_repositories", lambda: [])
+    monkeypatch.setattr(indexer, "get_repository_chunks", lambda name: {})
+    monkeypatch.setattr(indexer, "load_repository_state", lambda *args: {})
+    collection = MagicMock()
+    cleanup = MagicMock()
+    publish = MagicMock()
+    monkeypatch.setattr(indexer, "create_repository_generation", lambda name: ("stage", collection))
+    monkeypatch.setattr(indexer, "cleanup_repository_generation", cleanup)
+    monkeypatch.setattr(indexer, "commit_repository_generation", publish)
+    monkeypatch.setattr(indexer, "storage_access", nullcontext)
+    monkeypatch.setattr(repository_indexes, "discard_staging", MagicMock())
+
+    def clone(repo, target):
+        Path(target).mkdir(parents=True)
+        (Path(target) / "demo.py").write_text("def example():\n    return 1\n")
+
+    monkeypatch.setattr(app_module, "clone_github_repository", clone)
+    tasks = BackgroundTasks()
+    request = app_module.GitHubImportRequest(url="https://github.com/example/demo")
+    result = asyncio.run(app_module.import_github_repository(request, tasks))
+    route = "/repositories/import/cancel"
+    assert client.post(route, json={"repository": "demo", "cancel_token": "z"*43}).status_code == 409
+
+    def stop(*args, **kwargs):
+        payload = {"repository": "demo", "cancel_token": result["cancel_token"]}
+        assert client.post(route, json=payload).status_code == 202
+        return [0.1]
+
+    if stage == "queued":
+        stop()
+    monkeypatch.setattr(indexer, "get_embedding", stop if stage == "embedding" else lambda code: [0.1])
+    collection.upsert.side_effect = stop if stage == "staging" else None
+    asyncio.run(tasks())
+    assert app_module.get_index_status("demo") == "cancelled"
+    assert not (github_import.MANAGED_DIR / "demo").exists()
+    assert not app_module.get_repository_path("demo")
+    publish.assert_not_called()
+    assert cleanup.call_count == int(stage == "staging")
+    retry = import_control.reserve_import("demo", True)
+    assert retry is not None
+    try:
+        assert import_control.request_stop("demo", result["cancel_token"]) == "unavailable"
+    finally:
+        import_control.release_import("demo", retry)
 
 
 @pytest.mark.parametrize(

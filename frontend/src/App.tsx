@@ -31,6 +31,7 @@ import {
   fetchRepositorySuggestions,
   fetchRepositoryGraph,
   importGitHubRepository,
+  stopGitHubImport,
   type AnswerSource,
   type InspectionTarget,
   type QuerySession,
@@ -73,12 +74,15 @@ const GITHUB_IMPORT_REQUEST_TIMEOUT_MS = 15_000;
 const GITHUB_IMPORT_POLL_INTERVAL_MS = 2_000;
 const GITHUB_IMPORT_MAX_DURATION_MS = 10 * 60_000;
 
-type GitHubImportStatus = 'validating' | 'queued' | 'cloning' | 'indexing' | 'completed' | 'failed';
+type GitHubImportStatus = 'validating' | 'queued' | 'cloning' | 'indexing' | 'completed' | 'failed' | 'cancelled' | 'paused';
 
 type GitHubImportState = {
   url: string;
   repository: string | null;
   status: GitHubImportStatus;
+  cancelToken?: string;
+  stopping?: boolean;
+  stopError?: string;
   message: string;
   detail?: string;
 };
@@ -87,10 +91,27 @@ const githubImportStageLabels: Record<GitHubImportStatus, string> = {
   validating: 'Validating URL',
   queued: 'Queued',
   cloning: 'Cloning repository',
+  cancelled: 'Import stopped',
+  paused: 'Status checks paused',
   indexing: 'Indexing repository',
   completed: 'Completed',
   failed: 'Failed',
 };
+
+const importSessionKey = 'bowline.activeGithubImport';
+
+function restoreImport(): GitHubImportState | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(importSessionKey) ?? 'null');
+    if (!saved?.repository || !saved.cancelToken) return null;
+    return {
+      repository: saved.repository, cancelToken: saved.cancelToken, url: '',
+      status: 'queued', message: 'Checking the current import…',
+    };
+  } catch {
+    return null;
+  }
+}
 
 function layerScrollTop(target: HTMLElement) {
   const railOffset = window.matchMedia('(max-width: 880px)').matches ? 82 : 0;
@@ -569,16 +590,16 @@ function AskUnderstandSection({
   >(null);
   const [querySelectionError, setQuerySelectionError] = useState<string | null>(null);
   const [githubUrl, setGithubUrl] = useState('');
-  const [githubImport, setGithubImport] = useState<GitHubImportState | null>(null);
+  const [githubImport, setGithubImport] = useState<GitHubImportState | null>(restoreImport);
   const githubImportController = useRef<AbortController | null>(null);
-  const githubImportStartedAt = useRef(0);
+  const githubImportStartedAt = useRef<number | null>(null);
   const onRepositoryChangeRef = useRef(onRepositoryChange);
   const queryInputRef = useRef<HTMLTextAreaElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const hasEnteredAsk = useRef(false);
   const cancelRequestRef = useRef(cancelActiveRequest);
   const githubImportBusy = githubImport !== null
-    && ['validating', 'queued', 'cloning', 'indexing'].includes(githubImport.status);
+    && ['validating', 'queued', 'cloning', 'indexing', 'paused'].includes(githubImport.status);
   const scopedSession = session?.search_origin === 'repository' ? session : null;
   const universalSession = session?.search_origin === 'universal' ? session : null;
   const loading = scopedSession?.status === 'loading';
@@ -752,9 +773,17 @@ function AskUnderstandSection({
         setGithubUrl('');
         return;
       }
+      if (response.cancel_token) {
+        try {
+          sessionStorage.setItem(importSessionKey, JSON.stringify({
+            repository: response.repository, cancelToken: response.cancel_token,
+          }));
+        } catch { /* Stop still works until this page is refreshed. */ }
+      }
       setGithubImport({
         url: cleanUrl,
         repository: response.repository,
+        cancelToken: response.cancel_token ?? undefined,
         status: response.status === 'cloning' || response.status === 'indexing' ? response.status : 'queued',
         message: response.message,
       });
@@ -773,20 +802,37 @@ function AskUnderstandSection({
     }
   };
 
+  const stopImport = async () => {
+    if (!githubImport?.repository || !githubImport.cancelToken || githubImport.stopping) return;
+    const { repository, cancelToken } = githubImport;
+    githubImportStartedAt.current = Date.now();
+    setGithubImport({ ...githubImport, stopping: true, stopError: undefined,
+      status: githubImport.status === 'paused' ? 'queued' : githubImport.status });
+    try {
+      await stopGitHubImport(repository, cancelToken);
+    } catch (error) {
+      setGithubImport(current => current?.cancelToken === cancelToken && current.stopping
+        ? { ...current, stopping: false, stopError: error instanceof Error ? error.message : 'Could not stop import. Please retry.' }
+        : current);
+    }
+  };
+
   useEffect(() => {
     const repository = githubImport?.repository;
     const status = githubImport?.status;
     if (!repository || !status || !['queued', 'cloning', 'indexing'].includes(status)) return;
     let cancelled = false;
     let timer = 0;
+    githubImportStartedAt.current ??= Date.now();
     const deadline = githubImportStartedAt.current + GITHUB_IMPORT_MAX_DURATION_MS;
     const failSlowImport = () => {
       setGithubImport((current) => current && current.repository === repository
         && ['queued', 'cloning', 'indexing'].includes(current.status)
         ? {
             ...current,
-            status: 'failed',
-            message: 'Status checks stopped after 10 minutes. The import may still be running; check the repository list later.',
+            status: 'paused',
+            stopping: false,
+            message: 'The import may still be running. Check again or request a stop.',
           }
         : current);
     };
@@ -805,6 +851,17 @@ function AskUnderstandSection({
       try {
         const next = await fetchRepositoryIndexStatus(repository, controller.signal);
         if (cancelled) return;
+        if (['completed', 'failed', 'cancelled', 'not_found'].includes(next.status)) {
+          try { sessionStorage.removeItem(importSessionKey); } catch { /* Storage disabled. */ }
+        }
+        if (next.status === 'not_found') {
+          setGithubImport({ url: '', repository, status: 'failed', message: 'The server no longer has this import record. Check your repositories before retrying.' });
+          return;
+        }
+        if (next.status === 'cancelled') {
+          setGithubImport({ url: '', repository, status: 'cancelled', message: 'You can now import another repository.' });
+          return;
+        }
         if (next.status === 'completed') {
           setGithubImport((current) => current && current.repository === repository
             ? {
@@ -858,7 +915,7 @@ function AskUnderstandSection({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [githubImport?.repository, githubImport?.status]);
+  }, [githubImport?.repository, githubImport?.status, githubImport?.stopping]);
 
   const handleQuery = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -974,12 +1031,23 @@ function AskUnderstandSection({
               disabled={githubImportBusy}
               required
             />
-            <button type="submit" disabled={githubImportBusy || !githubUrl.trim()}>
+            {githubImport?.status === 'paused' && (
+              <button type="button" onClick={() => {
+                githubImportStartedAt.current = Date.now();
+                setGithubImport({ ...githubImport, status: 'queued', message: 'Checking the current import…' });
+              }}>Check again</button>
+            )}
+            {githubImportBusy && githubImport?.cancelToken ? (
+              <button type="button" onClick={stopImport} disabled={githubImport.stopping}>
+                <X size={16} aria-hidden="true" />
+                {githubImport.stopping ? 'Stopping…' : 'Stop import'}
+              </button>
+            ) : <button type="submit" disabled={githubImportBusy || !githubUrl.trim()}>
               {githubImportBusy
                 ? <LoaderCircle size={16} className="is-spinning" aria-hidden="true" />
                 : <ArrowRight size={16} aria-hidden="true" />}
               {githubImportBusy ? 'Importing…' : 'Import and index'}
-            </button>
+            </button>}
           </form>
           {githubImport && (
             <div
@@ -987,9 +1055,9 @@ function AskUnderstandSection({
               role={githubImport.status === 'failed' ? 'alert' : 'status'}
               aria-live="polite"
             >
-              {githubImport.status === 'completed'
+              {githubImport.status === 'completed' || githubImport.status === 'cancelled'
                 ? <Check size={16} aria-hidden="true" />
-                : githubImport.status === 'failed'
+                : githubImport.status === 'failed' || githubImport.status === 'paused'
                   ? <CircleAlert size={16} aria-hidden="true" />
                   : <LoaderCircle size={16} className="is-spinning" aria-hidden="true" />}
               <div>
@@ -998,7 +1066,9 @@ function AskUnderstandSection({
                   {githubImport.repository ? ` · ${githubImport.repository}` : ''}
                 </strong>
                 <span>
-                  {githubImport.message}
+                  {githubImportBusy && githubImport.stopping
+                    ? 'Waiting for the server to stop safely and clean up…'
+                    : (githubImportBusy && githubImport.stopError) || githubImport.message}
                   {githubImport.detail ? ` ${githubImport.detail}` : ''}
                 </span>
               </div>

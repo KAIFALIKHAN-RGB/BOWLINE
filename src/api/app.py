@@ -17,6 +17,7 @@ from src.rag.universal_pipeline import (
 )
 from pydantic import BaseModel, Field, field_validator
 from src.indexing.indexer import index_codebase
+from src.ingestion import import_control
 from src.utils.repositories import load_repositories, delete_repository
 from src.storage.chroma_store import (
     check_connection,
@@ -441,16 +442,31 @@ def run_github_import_task(url, repository_name, target):
         return
 
     with get_repo_lock(repository_name):
+        cloned = False
         try:
             if get_index_status(repository_name) != "queued":
                 return
+            import_control.check_import_cancelled()
             set_index_status(repository_name, "cloning")
             clone_github_repository(repository, target)
+            cloned = True
+            import_control.check_import_cancelled()
             canonical_repo_path = resolve_index_repository_path(target)
             set_index_status(repository_name, "indexing")
             index_codebase(str(canonical_repo_path), acquire_lock=False)
             set_index_status(repository_name, "completed")
             record_imported_repository(repository, canonical_repo_path)
+        except import_control.ImportCancelled:
+            try:
+                if cloned:
+                    if get_repository_path(repository_name) == str(Path(target).resolve()):
+                        delete_repository_path(repository_name)
+                    remove_managed_clone(repository_name, target)
+            except Exception:
+                logger.exception("Cancelled import cleanup failed for %s", repository_name)
+                set_index_status(repository_name, "failed", detail="Import stopped but cleanup failed.")
+                return
+            set_index_status(repository_name, "cancelled")
         except Exception as error:
             try:
                 remove_managed_clone(repository_name, target)
@@ -498,6 +514,22 @@ class GitHubImportResponse(BaseModel):
   status : str
   message : str
   already_imported : bool = False
+  cancel_token: str | None = None
+
+
+class StopImportRequest(BaseModel):
+    repository: str
+    cancel_token: str = Field(pattern=r"^[a-zA-Z0-9_-]{43}$")
+
+
+@app.post("/repositories/import/cancel", status_code=202)
+async def cancel_github_import(request: StopImportRequest):
+    status = import_control.request_stop(request.repository, request.cancel_token)
+    if status == "unavailable":
+        raise HTTPException(409, "This import is no longer active or belongs to another session.")
+    if status == "committing":
+        raise HTTPException(409, "The index is being finalized and can no longer be stopped.")
+    return {"repository": request.repository, "status": status}
 
 class RepositoryListResponse(BaseModel):
   repositories : list[str]
@@ -578,13 +610,18 @@ async def import_github_repository(request: GitHubImportRequest, background_task
                     "Remove it before importing."
                 ),
             )
-        set_index_status(repository_name, "queued")
-        background_tasks.add_task(
-            run_github_import_task,
-            repository.url,
-            repository_name,
-            str(target),
-        )
+        job = import_control.reserve_import(repository_name, is_public_mode())
+        if job is None:
+            raise HTTPException(429, "An import is already in progress. Please wait until it finishes.")
+        try:
+            set_index_status(repository_name, "queued")
+            background_tasks.add_task(
+                import_control.run_import, job, run_github_import_task,
+                repository.url, repository_name, str(target),
+            )
+        except Exception:
+            import_control.release_import(repository_name, job)
+            raise
   except HTTPException:
     raise
   except GitHubImportError as error:
@@ -601,6 +638,7 @@ async def import_github_repository(request: GitHubImportRequest, background_task
     "repository": repository_name,
     "status": "queued",
     "already_imported": False,
+    "cancel_token": job.token,
     "message": (
         f"Import started for '{repository_name}'. "
         "The repository will be cloned and indexed on this machine."

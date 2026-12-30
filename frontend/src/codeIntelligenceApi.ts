@@ -116,6 +116,7 @@ export type GitHubImportResponse = {
   status: string;
   message: string;
   already_imported?: boolean;
+  cancel_token?: string | null;
 };
 
 export type RepositoryIndexStatus = {
@@ -194,14 +195,27 @@ export async function importGitHubRepository(
   return (await response.json()) as GitHubImportResponse;
 }
 
+export async function stopGitHubImport(repository: string, cancelToken: string) {
+  const response = await fetch(`${API_BASE_URL}/repositories/import/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repository, cancel_token: cancelToken }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+}
+
 export async function fetchRepositoryIndexStatus(
   repository: string,
   signal: AbortSignal,
 ): Promise<RepositoryIndexStatus> {
-  return getJson<RepositoryIndexStatus>(
+  const response = await fetch(
     `${API_BASE_URL}/index/status/${encodeURIComponent(repository)}`,
-    signal,
+    { signal },
   );
+  if (response.status === 404) return { repository, status: 'not_found' };
+  if (!response.ok) throw new Error(await readError(response));
+  return (await response.json()) as RepositoryIndexStatus;
 }
 
 export async function fetchRepositorySuggestions(

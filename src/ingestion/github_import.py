@@ -2,7 +2,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,6 +16,7 @@ from urllib.parse import urlsplit
 from filelock import FileLock
 
 from src.utils.atomic_json import atomic_write_json
+from src.ingestion.import_control import ImportCancelled, check_import_cancelled, is_managed_import
 
 
 MANAGED_DIR = Path("data/imported_repositories")
@@ -242,6 +245,38 @@ def _describe_clone_failure(stderr):
     return "Could not clone the repository from GitHub."
 
 
+def _run_clone(command, environment, timeout):
+    if not is_managed_import():
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout,
+                              env=environment, shell=False, check=False)
+
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          text=True, env=environment, start_new_session=os.name == "posix") as git:
+        try:
+            while True:
+                check_import_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    _, stderr = git.communicate(timeout=min(0.5, remaining))
+                    return subprocess.CompletedProcess(command, git.returncode, stderr=stderr)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if git.poll() is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(git.pid, signal.SIGKILL)
+                    elif os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(git.pid), "/T", "/F"],
+                                       capture_output=True, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                git.kill()
+
+
 def clone_github_repository(repository, target, timeout=CLONE_TIMEOUT_SECONDS):
     """Clone a validated public repository into the managed directory."""
     root = MANAGED_DIR.resolve()
@@ -271,15 +306,10 @@ def clone_github_repository(repository, target, timeout=CLONE_TIMEOUT_SECONDS):
     ]
 
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=environment,
-            shell=False,
-            check=False,
-        )
+        result = _run_clone(command, environment, timeout)
+    except ImportCancelled:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     except FileNotFoundError as error:
         shutil.rmtree(staging, ignore_errors=True)
         raise GitHubImportError(

@@ -1,4 +1,5 @@
 from src.ingestion.loader import load_python_file
+from src.ingestion.import_control import ImportCancelled, begin_import_commit, check_import_cancelled
 from src.ingestion.reader import read_python_file
 from src.ingestion.paths import resolve_repository_root
 from src.parser.ast_parser import parse_code
@@ -37,6 +38,7 @@ def _run_indexing(repo_path, repository_name):
     repository_root = resolve_repository_root(repo_path)
     save_repository_path(repository_name, str(repository_root))
     files = load_python_file(repo_path)
+    check_import_cancelled()
     old_state = load_repository_state(repository_name, repository_root)
     new_state = {}
     staged_chunks = []
@@ -77,6 +79,7 @@ def _run_indexing(repo_path, repository_name):
         )
 
     for file in files:
+        check_import_cancelled()
         file = Path(file).resolve(strict=True)
         relative_path = file.relative_to(repository_root).as_posix()
         file_key = f"{repository_name}/{relative_path}"
@@ -127,6 +130,7 @@ def _run_indexing(repo_path, repository_name):
         reusable_by_path.pop(relative, None)
 
     for relative_path in unchanged_relative_paths:
+        check_import_cancelled()
         for document, metadata, embedding in reusable_by_path.get(relative_path, []):
             if embedding is None:
                 # Old collections without stored embeddings need re-embedding.
@@ -147,6 +151,7 @@ def _run_indexing(repo_path, repository_name):
                 })
 
     for chunk in changed_chunks:
+        check_import_cancelled()
         embedding = get_embedding(chunk["code"])
         staged_chunks.append({
             "code": chunk["code"],
@@ -165,11 +170,13 @@ def _run_indexing(repo_path, repository_name):
             "embedding": embedding,
         })
 
+    check_import_cancelled()
     stage_name = None
     try:
         stage_name, stage_collection = create_repository_generation(repository_name)
         with storage_access():
             for offset in range(0, len(staged_chunks), 128):
+                check_import_cancelled()
                 batch = staged_chunks[offset:offset + 128]
                 # Existing vectors are copied verbatim; changed files alone are embedded.
                 stage_collection.upsert(
@@ -192,6 +199,7 @@ def _run_indexing(repo_path, repository_name):
                     ],
                     metadatas=[item["metadata"] for item in batch],
                 )
+        begin_import_commit()
         commit_repository_generation(repository_name, stage_name, len(staged_chunks))
         stage_name = None
     finally:
@@ -238,6 +246,9 @@ def index_codebase(repo_path, *, acquire_lock=True):
                 _run_indexing(repo_path, repository_name)
             set_index_status(repository_name, "completed")
 
+        except ImportCancelled:
+            # The import worker publishes the terminal state after cleanup.
+            raise
         except Exception:
             set_index_status(repository_name, "failed")
             logger.exception("Indexing failed for repository %s.", repository_name)
